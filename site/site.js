@@ -50,3 +50,15 @@ async function render() {
   }
 }
 render();
+
+const root = document.documentElement;
+document.getElementById('theme-toggle').addEventListener('click', () => {
+  const dark = root.dataset.theme ? root.dataset.theme === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches;
+  root.dataset.theme = dark ? 'light' : 'dark';
+  try { localStorage.setItem('klburn-theme', root.dataset.theme); } catch {}
+});
+const nav = document.getElementById('site-nav');
+const menu = document.getElementById('menu-toggle');
+const setMenu = open => { nav.classList.toggle('open', open); menu.setAttribute('aria-expanded', String(open)); };
+menu.addEventListener('click', () => setMenu(!nav.classList.contains('open')));
+nav.addEventListener('click', event => { if (event.target.closest('a')) setMenu(false); });
