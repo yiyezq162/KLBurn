@@ -63,8 +63,8 @@
       <div class="wrap hero-grid">
         <div class="hero-copy">
           <p class="eyebrow"><span class="pulse" aria-hidden="true"></span>开源 · 服务器出厂老化测试启动盘</p>
-          <h1>插上 U 盘，开机，<br><em>走开。</em></h1>
-          <p class="lead">跑完拔盘，U 盘里就有一份中文验收报告（HTML + PDF）和全部原始数据。不用装系统，也不依赖任何服务端。</p>
+          <h1>服务器老化测试，<br><em>插盘开机就能跑</em></h1>
+          <p class="lead">从 U 盘启动，自动完成配置采集、压力测试和测后复查，测完直接在 U 盘里生成中文验收报告（HTML 和 PDF）。不用装系统，不用联网。</p>
           <div class="actions">
             <a class="btn btn-primary" href="#download">下载启动镜像</a>
             <a class="btn btn-ghost" href="#start">快速上手</a>
@@ -90,15 +90,15 @@
   [6]  INVENTORY ONLY  collect + cross-check only
 
   Press 0-6, ENTER to accept.  <span class="t-warn">Auto-select in 34s</span><span class="cursor" aria-hidden="true"></span></pre>
-          <figcaption>开机第一屏：选测试范围，60 秒不按就默认全量。</figcaption>
+          <figcaption>开机后的第一个界面：选择测试范围，60 秒内不操作就默认全量测试。</figcaption>
         </figure>
       </div>
       <div class="wrap">
         <dl class="stats">
-          <div><dt>测试阶段</dt><dd>6<small>个</small></dd><p>采集到测后复查</p></div>
-          <div><dt>判定状态</dt><dd>4<small>态</small></dd><p>PASS / WARN / SKIP / FAIL</p></div>
-          <div><dt>内存专用版</dt><dd>~3<small>分钟</small></dd><p>开机不问任何东西</p></div>
-          <div><dt>服务端依赖</dt><dd>0</dd><p>报告直接落在 U 盘</p></div>
+          <div><dt>测试阶段</dt><dd>6<small>个</small></dd><p>从配置采集到测后复查</p></div>
+          <div><dt>判定结果</dt><dd>4<small>种</small></dd><p>PASS / WARN / SKIP / FAIL</p></div>
+          <div><dt>内存专用版</dt><dd>~3<small>分钟</small></dd><p>开机后无需任何操作</p></div>
+          <div><dt>联网要求</dt><dd>无</dd><p>报告直接保存在 U 盘</p></div>
         </dl>
       </div>
     </section>
@@ -107,36 +107,36 @@
       <div class="wrap">
         <div class="section-head">
           <p class="kicker">01 · 下载</p>
-          <h2 id="download-title">两种盘，按任务挑一张</h2>
-          <p>两种盘出自同一份源码、同一个版本号，每次成对发布。</p>
+          <h2 id="download-title">选择版本</h2>
+          <p>整机测试版和内存专用版用同一份源码构建，版本号相同，每次一起发布。</p>
         </div>
         <div class="status" role="status"><span class="dot" aria-hidden="true"></span><p id="release-status">正在读取版本数据…</p></div>
         <div class="editions">
           <article class="edition edition-full">
             <div class="edition-head"><span class="tag">FULL</span><h3>整机测试版</h3></div>
-            <p class="edition-sub">出厂验收、整机老化</p>
+            <p class="edition-sub">适合出厂验收和整机老化</p>
             <ul class="checks">
-              <li>开机选范围（全量 / CPU / 内存 / 显卡 / 硬盘 / 仅清单）和时长</li>
-              <li>采集 → 核对 → 基准 → 专项验证 → 压测 → 测后复查</li>
-              <li>不按任何键，默认「全量 + 标准 30 分钟」</li>
+              <li>开机可选测试范围（全量 / CPU / 内存 / 显卡 / 硬盘 / 仅导出配置）和测试时长</li>
+              <li>配置采集 → 一致性核对 → 性能基准 → 专项检测 → 压力测试 → 测后复查</li>
+              <li>无人操作时默认全量测试，时长 30 分钟</li>
             </ul>
             <div id="full-download" class="asset"><p class="muted">正在读取下载信息…如果一直没有出现下载按钮，请到 <a href="https://github.com/yiyezq162/KLBurn/releases">GitHub Releases</a> 下载。</p></div>
           </article>
           <article class="edition edition-mem">
             <div class="edition-head"><span class="tag">MEM</span><h3>内存专用版</h3></div>
-            <p class="edition-sub">一批内存逐台过筛、查假条子</p>
+            <p class="edition-sub">适合批量检测内存，识别翻新和假冒内存条</p>
             <ul class="checks">
-              <li>什么都不用选，约 3 分钟出结果</li>
-              <li>逐条读出槽位、型号、序列号、生产周次，压测并查 ECC</li>
-              <li>序列号重复、SPD 被克隆都会标出；只有内存坏才判 FAIL</li>
+              <li>无需任何选择，约 3 分钟出结果</li>
+              <li>逐条读取槽位、型号、序列号和生产日期，压测后检查 ECC 错误</li>
+              <li>能发现重复序列号和被克隆的 SPD 信息；只有内存本身故障才判 FAIL</li>
             </ul>
             <div id="mem-download" class="asset"><p class="muted">正在读取下载信息…如果一直没有出现下载按钮，请到 <a href="https://github.com/yiyezq162/KLBurn/releases">GitHub Releases</a> 下载。</p></div>
           </article>
         </div>
         <div class="more-downloads">
           <div class="panel">
-            <h3>定制构建工具</h3>
-            <p class="muted">换成自己的名称、报告抬头和标识。Windows / macOS / Linux 提供命令行入口，ISO 在 x86_64 Ubuntu 24.04 上构建（本机或 SSH 构建机）。</p>
+            <h3>定制版构建工具</h3>
+            <p class="muted">可替换产品名称、报告标题和 Logo。Windows / macOS / Linux 提供命令行入口，ISO 在 x86_64 Ubuntu 24.04 上构建（本机或 SSH 构建机）。</p>
             <div id="tool-downloads" class="pills"><p class="muted">工具包随通过验收的版本一起发布。</p></div>
             <a class="text-link" href="https://github.com/yiyezq162/KLBurn/blob/main/docs/custom-build.md">定制与环境要求 ↗</a>
           </div>
@@ -154,32 +154,32 @@
       <div class="wrap">
         <div class="section-head">
           <p class="kicker">02 · 快速上手</p>
-          <h2 id="start-title">从下载到报告，四步</h2>
-          <p>需要一根 16 GB 左右的 U 盘和一台 Windows 电脑（用来写盘、看报告）。</p>
+          <h2 id="start-title">四步完成一次测试</h2>
+          <p>准备一个 16 GB 左右的 U 盘，以及一台用来制作启动盘、查看报告的 Windows 电脑。</p>
         </div>
         <ol class="steps">
           <li>
             <h3>校验镜像</h3>
-            <p>下载 ISO 后比对 SHA256。full 和 mem 的校验值不一样，别混用。</p>
+            <p>下载 ISO 后核对 SHA256。整机版和内存版的校验值不同，注意区分。</p>
           </li>
           <li>
-            <h3>制作 U 盘</h3>
-            <p>用 <a href="https://rufus.ie/zh/">Rufus</a> 写盘，分区类型选 GPT。点「开始」后<strong>必须选「DD 映像模式」</strong>；写完 Windows 提示格式化时点取消。</p>
+            <h3>制作启动盘</h3>
+            <p>用 <a href="https://rufus.ie/zh/">Rufus</a> 写入镜像，分区类型选 GPT。点击「开始」后<strong>务必选择「DD 映像模式」</strong>；写完后如果 Windows 提示格式化，点取消。</p>
           </li>
           <li>
-            <h3>建报告分区</h3>
-            <p>在 U 盘剩余空间新建一个 <strong>exFAT</strong> 分区，卷标写 <code>KLBURN</code>（全大写），报告就存在这里。</p>
+            <h3>创建报告分区</h3>
+            <p>在 U 盘剩余空间新建一个 <strong>exFAT</strong> 分区，卷标设为 <code>KLBURN</code>（全大写），测试报告会保存在这里。</p>
           </li>
           <li>
-            <h3>开机，等报告</h3>
-            <p>BIOS 启动菜单选 U 盘，选好范围和时长后就可以离开。出现 PASS / FAIL 大字后拔盘，打开 <code>.html</code> 或 <code>.pdf</code> 报告。</p>
+            <h3>启动测试</h3>
+            <p>在 BIOS 启动菜单中选择 U 盘，选好测试范围和时长后即可无人值守。屏幕显示 PASS / FAIL 结果后拔下 U 盘，打开 <code>.html</code> 或 <code>.pdf</code> 报告查看。</p>
           </li>
         </ol>
-        <p class="warn"><strong>注意：</strong>写盘会清空整根 U 盘。硬盘压测会擦除被测服务器的数据盘，所以要确认两次，默认跳过。</p>
+        <p class="warn"><strong>注意：</strong>写入镜像会清空整个 U 盘。硬盘压测会擦除被测服务器数据盘上的数据，所以默认跳过，开启时需要确认两次。</p>
         <div class="link-row">
-          <a href="https://github.com/yiyezq162/KLBurn/blob/main/docs/usb-rufus.md">U 盘制作详细步骤</a>
-          <a href="https://github.com/yiyezq162/KLBurn/blob/main/docs/operating.md">现场每一屏怎么操作</a>
-          <a href="https://github.com/yiyezq162/KLBurn/blob/main/docs/reports.md">读懂报告</a>
+          <a href="https://github.com/yiyezq162/KLBurn/blob/main/docs/usb-rufus.md">启动盘制作详细步骤</a>
+          <a href="https://github.com/yiyezq162/KLBurn/blob/main/docs/operating.md">现场操作说明</a>
+          <a href="https://github.com/yiyezq162/KLBurn/blob/main/docs/reports.md">报告说明</a>
         </div>
       </div>
     </section>
@@ -189,13 +189,13 @@
         <div>
           <div class="section-head">
             <p class="kicker">03 · 报告</p>
-            <h2 id="output-title">跑完一轮，U 盘里多一个文件夹</h2>
-            <p>交付给客户的只有同名的 HTML 和 PDF。原始数据都在 <code>raw\</code> 里，留给自己排查，不外发。</p>
+            <h2 id="output-title">每次测试生成一个报告目录</h2>
+            <p>交给客户的是同名的 HTML 和 PDF 两份报告。原始数据放在 <code>raw\</code> 目录，供内部排查使用，不建议外发。</p>
           </div>
           <ul class="output-points">
-            <li><svg class="i" aria-hidden="true"><use href="#i-file"/></svg><div><b>交付报告</b><span>HTML 与 PDF 同一份内容，抬头写明本轮测试范围</span></div></li>
-            <li><svg class="i" aria-hidden="true"><use href="#i-layers"/></svg><div><b>逐条判定</b><span><code>results.jsonl</code> 每条判定一行，整机结论就从这里算</span></div></li>
-            <li><svg class="i" aria-hidden="true"><use href="#i-lock"/></svg><div><b>可校验</b><span><code>SHA256SUMS</code> 覆盖整个目录，拿到手能核对有没有被改过</span></div></li>
+            <li><svg class="i" aria-hidden="true"><use href="#i-file"/></svg><div><b>交付报告</b><span>HTML 和 PDF 内容一致，标题中注明本次测试范围</span></div></li>
+            <li><svg class="i" aria-hidden="true"><use href="#i-layers"/></svg><div><b>逐项结果</b><span><code>results.jsonl</code> 每行一条判定，整机结论由此汇总</span></div></li>
+            <li><svg class="i" aria-hidden="true"><use href="#i-lock"/></svg><div><b>防篡改校验</b><span><code>SHA256SUMS</code> 覆盖整个目录，可以核对文件是否被改动</span></div></li>
           </ul>
         </div>
         <figure class="tree" aria-label="一次运行产出的目录结构示例">
@@ -204,17 +204,17 @@
 <span class="t-ok">├── …_Full.pdf</span>            <span class="t-badge">交付</span>
 ├── meta.json             版本、范围、时长
 ├── results.jsonl         每条判定一行
-├── metrics.jsonl         零散实测数值
+├── metrics.jsonl         各项实测数值
 ├── sys_metrics.csv       压测期间每 5 秒采样
 ├── gpu_metrics.csv       逐卡 20 列监控
 ├── klburn.log            全程运行日志
 ├── SHA256SUMS            整个目录的校验清单
-<span class="t-muted">└── raw\</span>                  <span class="t-badge muted">不外发</span>
+<span class="t-muted">└── raw\</span>                  <span class="t-badge muted">内部</span>
 <span class="t-muted">    ├── INTERNAL_….html   内部工程报告</span>
 <span class="t-muted">    ├── smart-pre\  smart-post\</span>
 <span class="t-muted">    ├── counters-pre.txt  counters-post.txt</span>
 <span class="t-muted">    └── bench\ validate\ stress\ …</span></pre>
-          <figcaption>实测一份完整档：128 个文件、1.5 MB。</figcaption>
+          <figcaption>一次完整测试的实际产出：128 个文件，共 1.5 MB。</figcaption>
         </figure>
       </div>
     </section>
@@ -223,28 +223,28 @@
       <div class="wrap">
         <div class="section-head">
           <p class="kicker">04 · 测试内容</p>
-          <h2 id="tests-title">六个阶段，压测之后还要复查</h2>
-          <p>压测跑完不报错，不等于机器没问题，关键要看压测把什么问题逼了出来。</p>
+          <h2 id="tests-title">六个测试阶段</h2>
+          <p>压测过程中不报错，不代表机器没有问题。关键是对比压测前后的状态，看有没有新出现的错误。</p>
         </div>
         <ol class="phases">
-          <li><b>采集</b><span>整机、CPU、逐条内存、硬盘（含阵列卡后的物理盘）、网卡、显卡、电源、BMC</span></li>
-          <li><b>核对</b><span>同规格部件的型号与固件、内存容量、PCIe 降级、序列号。配置不一致判 WARN</span></li>
-          <li><b>基准</b><span>CPU 浮点、内存带宽、硬盘读写、显卡带宽与互联。只报数，不判合格</span></li>
+          <li><b>采集</b><span>整机、CPU、每条内存、硬盘（包括 RAID 卡后的物理盘）、网卡、显卡、电源、BMC</span></li>
+          <li><b>核对</b><span>同规格部件的型号和固件、内存容量、PCIe 链路降速、序列号。配置不一致判 WARN</span></li>
+          <li><b>基准</b><span>CPU 浮点、内存带宽、硬盘读写、显卡带宽和互联。只记录数值，不判定是否合格</span></li>
           <li><b>专项</b><span>CPU 计算正确性、SMART 自检、网卡自检、显卡厂商诊断</span></li>
-          <li><b>压测</b><span>CPU / 内存 / 显卡并发跑满时长，硬盘单独跑</span></li>
-          <li><b>复查</b><span>ECC、热节流、PCIe AER、内核日志、BMC 事件、SMART 增量，都按压测前后的差值判</span></li>
+          <li><b>压测</b><span>CPU、内存、显卡同时满载运行到设定时长，硬盘单独测试</span></li>
+          <li><b>复查</b><span>对比压测前后的 ECC 错误、温度降频、PCIe AER、内核日志、BMC 事件和 SMART 计数</span></li>
         </ol>
 
-        <h3 class="sub-title">整机版的六个范围</h3>
+        <h3 class="sub-title">整机版测试范围</h3>
         <div class="scopes">
-          <div class="scope main"><kbd>1</kbd><div><b>全量测试</b><span>出厂验收用这个 · <code>_Full</code></span></div></div>
-          <div class="scope"><kbd>2</kbd><div><b>CPU</b><span>换过 CPU、怀疑算错 · <code>_CPU</code></span></div></div>
-          <div class="scope"><kbd>3</kbd><div><b>内存</b><span>换过内存、查 ECC · <code>_MEM</code></span></div></div>
+          <div class="scope main"><kbd>1</kbd><div><b>全量测试</b><span>出厂验收推荐 · <code>_Full</code></span></div></div>
+          <div class="scope"><kbd>2</kbd><div><b>CPU</b><span>更换 CPU 或怀疑计算出错 · <code>_CPU</code></span></div></div>
+          <div class="scope"><kbd>3</kbd><div><b>内存</b><span>更换内存或排查 ECC 错误 · <code>_MEM</code></span></div></div>
           <div class="scope"><kbd>4</kbd><div><b>显卡</b><span>只验显卡 · <code>_GPU</code></span></div></div>
-          <div class="scope"><kbd>5</kbd><div><b>硬盘</b><span>时长全给硬盘 · <code>_DISK</code></span></div></div>
-          <div class="scope"><kbd>6</kbd><div><b>仅导出报告</b><span>几分钟出配置清单 · <code>_INFO</code></span></div></div>
+          <div class="scope"><kbd>5</kbd><div><b>硬盘</b><span>全部时长用于硬盘 · <code>_DISK</code></span></div></div>
+          <div class="scope"><kbd>6</kbd><div><b>仅导出配置</b><span>几分钟生成配置清单 · <code>_INFO</code></span></div></div>
         </div>
-        <p class="note">单项范围的报告不能当整机验收依据，报告抬头会写明本轮范围。</p>
+        <p class="note">单项测试的报告不能作为整机验收依据，报告标题会注明测试范围。</p>
       </div>
     </section>
 
@@ -252,15 +252,15 @@
       <div class="wrap">
         <div class="section-head">
           <p class="kicker">05 · 判定原则</p>
-          <h2 id="principles-title">宁可说「没测」，也不乱判</h2>
+          <h2 id="principles-title">没测到的，不会判为合格</h2>
         </div>
         <div class="cards">
-          <article><span class="card-icon"><svg class="i" aria-hidden="true"><use href="#i-scale"/></svg></span><h3>四态判定</h3><p>PASS / WARN / SKIP / FAIL。没装显卡、没接网线判 SKIP，装了却认不到才判 FAIL。一条判定都没有时，报告会写明本报告无效。</p><div class="verdicts" aria-hidden="true"><i class="v-pass">PASS</i><i class="v-warn">WARN</i><i class="v-skip">SKIP</i><i class="v-fail">FAIL</i></div></article>
-          <article><span class="card-icon"><svg class="i" aria-hidden="true"><use href="#i-gauge"/></svg></span><h3>性能只报不判</h3><p>代码里没有任何「参考值」。由做验收的人，用自己的标准去对实测数据。</p></article>
-          <article><span class="card-icon"><svg class="i" aria-hidden="true"><use href="#i-shield"/></svg></span><h3>不冤枉好机器</h3><p>测试环境自己的问题（比如 OOM、驱动不支持新卡）判 WARN 或 SKIP，并写明原因。</p></article>
-          <article><span class="card-icon"><svg class="i" aria-hidden="true"><use href="#i-layers"/></svg></span><h3>阵列卡后面也查</h3><p>自动识别 RAID 卡，逐块透传读物理盘的 SMART，避免「报告写 PASS，一块盘都没查」。</p></article>
-          <article><span class="card-icon"><svg class="i" aria-hidden="true"><use href="#i-lock"/></svg></span><h3>不会写坏启动盘</h3><p>硬盘压测的目标盘要经过五道排除，Ventoy 场景按设备号反查；破坏性写入要确认两次。</p></article>
-          <article><span class="card-icon"><svg class="i" aria-hidden="true"><use href="#i-save"/></svg></span><h3>报告一定落盘</h3><p>报告分区有四层回退查找，都找不到时屏幕上会给黄色大框警告，不会悄悄丢报告。</p></article>
+          <article><span class="card-icon"><svg class="i" aria-hidden="true"><use href="#i-scale"/></svg></span><h3>四种结果</h3><p>PASS / WARN / SKIP / FAIL。没装显卡、没接网线判 SKIP，装了却识别不到才判 FAIL。如果一条判定都没有，报告会注明结果无效。</p><div class="verdicts" aria-hidden="true"><i class="v-pass">PASS</i><i class="v-warn">WARN</i><i class="v-skip">SKIP</i><i class="v-fail">FAIL</i></div></article>
+          <article><span class="card-icon"><svg class="i" aria-hidden="true"><use href="#i-gauge"/></svg></span><h3>性能只记录不评判</h3><p>程序里不设任何参考值，由验收人员按自己的标准对照实测数据。</p></article>
+          <article><span class="card-icon"><svg class="i" aria-hidden="true"><use href="#i-shield"/></svg></span><h3>避免误判</h3><p>测试环境本身的问题（比如内存不足、驱动不支持新显卡）判 WARN 或 SKIP，并注明原因。</p></article>
+          <article><span class="card-icon"><svg class="i" aria-hidden="true"><use href="#i-layers"/></svg></span><h3>RAID 卡后的硬盘也检查</h3><p>自动识别 RAID 卡，逐块读取物理硬盘的 SMART 信息，避免报告显示通过但硬盘实际没测到。</p></article>
+          <article><span class="card-icon"><svg class="i" aria-hidden="true"><use href="#i-lock"/></svg></span><h3>保护启动盘</h3><p>硬盘压测的目标盘要经过五重排除，用 Ventoy 启动时按设备号反查；破坏性写入需要确认两次。</p></article>
+          <article><span class="card-icon"><svg class="i" aria-hidden="true"><use href="#i-save"/></svg></span><h3>报告不会悄悄丢失</h3><p>按四种方式依次查找报告分区，都找不到时屏幕会显示醒目的黄色警告。</p></article>
         </div>
       </div>
     </section>
@@ -269,17 +269,17 @@
       <div class="wrap">
         <div class="section-head">
           <p class="kicker">06 · 文档</p>
-          <h2 id="docs-title">按你要做的事找</h2>
+          <h2 id="docs-title">常用文档</h2>
         </div>
         <div class="docs">
-          <a href="https://github.com/yiyezq162/KLBurn/blob/main/docs/usb-rufus.md"><b>做一根 U 盘</b><span>Rufus 写盘 + exFAT 分区</span></a>
-          <a href="https://github.com/yiyezq162/KLBurn/blob/main/docs/operating.md"><b>现场操作</b><span>每一屏长什么样、出问题怎么办</span></a>
-          <a href="https://github.com/yiyezq162/KLBurn/blob/main/docs/reports.md"><b>读懂报告</b><span>产出哪些文件、哪份交付</span></a>
-          <a href="https://github.com/yiyezq162/KLBurn/blob/main/docs/mem-edition.md"><b>内存专用版</b><span>三分钟过一台、查假条子</span></a>
-          <a href="https://github.com/yiyezq162/KLBurn/blob/main/docs/first-run-checklist.md"><b>真机首跑清单</b><span>QEMU 覆盖不到的检查项</span></a>
+          <a href="https://github.com/yiyezq162/KLBurn/blob/main/docs/usb-rufus.md"><b>制作启动盘</b><span>Rufus 写入镜像和创建 exFAT 分区</span></a>
+          <a href="https://github.com/yiyezq162/KLBurn/blob/main/docs/operating.md"><b>现场操作</b><span>每个界面的说明和常见问题</span></a>
+          <a href="https://github.com/yiyezq162/KLBurn/blob/main/docs/reports.md"><b>报告说明</b><span>生成哪些文件，哪些交给客户</span></a>
+          <a href="https://github.com/yiyezq162/KLBurn/blob/main/docs/mem-edition.md"><b>内存专用版</b><span>快速批量检测内存</span></a>
+          <a href="https://github.com/yiyezq162/KLBurn/blob/main/docs/first-run-checklist.md"><b>真机首测清单</b><span>虚拟机覆盖不到的检查项</span></a>
           <a href="https://github.com/yiyezq162/KLBurn/blob/main/docs/building.md"><b>从源码构建</b><span>x86_64 Ubuntu 24.04</span></a>
-          <a href="https://github.com/yiyezq162/KLBurn/blob/main/docs/toolbox.md"><b>工具清单</b><span>盘里有什么、缺了会怎样</span></a>
-          <a href="https://github.com/yiyezq162/KLBurn/blob/main/docs/architecture.md"><b>架构与不变量</b><span>改代码前必读</span></a>
+          <a href="https://github.com/yiyezq162/KLBurn/blob/main/docs/toolbox.md"><b>工具清单</b><span>包含哪些工具，缺少时的影响</span></a>
+          <a href="https://github.com/yiyezq162/KLBurn/blob/main/docs/architecture.md"><b>架构说明</b><span>修改代码前请先阅读</span></a>
         </div>
       </div>
     </section>
@@ -306,7 +306,7 @@
     <div class="wrap footer-inner">
       <div class="footer-brand">
         <span class="wordmark"><img src="favicon.svg" alt="" width="24" height="24">KLBurn</span>
-        <p>测试有边界，结论有依据。</p>
+        <p>开源的服务器出厂老化测试工具</p>
       </div>
       <nav class="footer-links" aria-label="页脚导航">
         <a href="https://github.com/yiyezq162/KLBurn">GitHub</a>
