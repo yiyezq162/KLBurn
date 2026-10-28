@@ -1648,6 +1648,106 @@ RAID_FAULT_FOUND=0
 
 # ================================================================
 echo
+echo "=== 内核日志：只有可纠正 PCIe 错误时判 WARN，和 PCIe 错误计数复查同一口径 ==="
+# 1.10.7 两台海光 3350（OPN3350）真机原文：root port 00:01.2 的物理层 Receiver Error，
+# 固件经 APEI/GHES 转报。第一条记录开机太早、不带 {序号}。
+# 旧结论：「开机内核日志复查」FAIL「CPU 机器检查异常（MCE）83 条」，
+# 同一批错误「PCIe 错误计数复查」判 WARN「不影响数据正确性」—— 自相矛盾。
+DMESG_GHES_CE="$TMP/dmesg-ghes-ce.txt"
+cat > "$DMESG_GHES_CE" <<'EOF'
+[Mon Oct 19 19:15:44 2026] [Hardware Error]: event severity: info
+[Mon Oct 19 19:15:44 2026] [Hardware Error]:  Error 0, type: corrected
+[Mon Oct 19 19:15:44 2026] [Hardware Error]:  fru_text: PcieError
+[Mon Oct 19 19:15:44 2026] [Hardware Error]:   section_type: PCIe error
+[Mon Oct 19 19:15:44 2026] [Hardware Error]:   port_type: 4, root port
+[Mon Oct 19 19:15:44 2026] [Hardware Error]:   device_id: 0000:00:01.2
+[Mon Oct 19 19:15:44 2026] [Hardware Error]:   vendor_id: 0x1d94, device_id: 0x1453
+[Mon Oct 19 19:16:00 2026] {1}[Hardware Error]: Hardware error from APEI Generic Hardware Error Source: 512
+[Mon Oct 19 19:16:00 2026] {1}[Hardware Error]: event severity: info
+[Mon Oct 19 19:16:00 2026] {1}[Hardware Error]:  Error 0, type: corrected
+[Mon Oct 19 19:16:00 2026] {1}[Hardware Error]:  fru_text: PcieError
+[Mon Oct 19 19:16:00 2026] {1}[Hardware Error]:   section_type: PCIe error
+[Mon Oct 19 19:16:00 2026] {1}[Hardware Error]:   port_type: 4, root port
+[Mon Oct 19 19:16:00 2026] {1}[Hardware Error]:   device_id: 0000:00:01.2
+[Mon Oct 19 19:16:00 2026] {1}[Hardware Error]:   vendor_id: 0x1d94, device_id: 0x1453
+[Mon Oct 19 19:16:00 2026] pcieport 0000:00:01.2: AER: aer_status: 0x00000001, aer_mask: 0x00006000
+[Mon Oct 19 19:16:00 2026] pcieport 0000:00:01.2: AER: aer_layer=Physical Layer, aer_agent=Receiver ID
+EOF
+dmesg_scan_hw_errors "$DMESG_GHES_CE" "$TMP/ghes-hits.txt"
+check "扫描关键字不变：可纠正的那几行照样命中" "17" "$(count_lines "$TMP/ghes-hits.txt")"
+dmesg_split_corrected_pcie "$TMP/ghes-hits.txt" "$TMP/ghes-hard.txt" "$TMP/ghes-corr.txt"
+check "整段都归到可纠正 PCIe（含没序号的首条记录和随后的 aer_status/aer_layer）" "17" \
+      "$(count_lines "$TMP/ghes-corr.txt")"
+check "  其余硬件错误那边一条不剩" "0" "$(count_lines "$TMP/ghes-hard.txt")"
+
+cp "$DMESG_GHES_CE" "$RAW_DIR/dmesg-pre.txt"
+LAST_STATUS=""; LAST_DETAIL=""; verify_dmesg_boot
+check "开机只有可纠正 PCIe 错误 -> WARN（不是 FAIL）" "WARN" "$LAST_STATUS"
+check "  文案点出是哪个口" "1" "$(printf '%s' "$LAST_DETAIL" | grep -c '00:01.2')"
+check "  不许再说成 CPU 机器检查异常" "0" "$(printf '%s' "$LAST_DETAIL" | grep -c 'MCE\|机器检查')"
+
+# 混着别的硬件错误 -> 照样 FAIL，结论只说那些硬错误
+cat "$DMESG_GHES_CE" "$DMESG_BAD" > "$RAW_DIR/dmesg-pre.txt"
+LAST_STATUS=""; LAST_DETAIL=""; verify_dmesg_boot
+check "可纠正 PCIe 混着阵列卡故障 -> 照样 FAIL" "FAIL" "$LAST_STATUS"
+check "  FAIL 的条数只数硬错误（阵列卡那 9 行）" "1" \
+      "$(printf '%s' "$LAST_DETAIL" | grep -c '共 9 条日志')"
+
+# 固件转报的**不可纠正** PCIe 记录、和**可纠正的内存**记录都不许降级
+while IFS='|' read -r label sev typ sect; do
+  {
+    printf '[Mon Oct 19 19:20:00 2026] {7}[Hardware Error]: Hardware error from APEI Generic Hardware Error Source: 512\n'
+    printf '[Mon Oct 19 19:20:00 2026] {7}[Hardware Error]: event severity: %s\n' "$sev"
+    printf '[Mon Oct 19 19:20:00 2026] {7}[Hardware Error]:  Error 0, type: %s\n' "$typ"
+    printf '[Mon Oct 19 19:20:00 2026] {7}[Hardware Error]:   section_type: %s\n' "$sect"
+    printf '[Mon Oct 19 19:20:00 2026] {7}[Hardware Error]:   device_id: 0000:00:01.2\n'
+    printf '[Mon Oct 19 19:20:00 2026] pcieport 0000:00:01.2: AER: aer_status: 0x00004000, aer_mask: 0x00000000\n'
+  } > "$RAW_DIR/dmesg-pre.txt"
+  LAST_STATUS=""; LAST_DETAIL=""; verify_dmesg_boot
+  check "$label -> FAIL" "FAIL" "$LAST_STATUS"
+  check "  $label 标成固件上报，不说成 MCE" "0" "$(printf '%s' "$LAST_DETAIL" | grep -c 'MCE')"
+done <<'EOF'
+固件转报的不可纠正 PCIe 错误|recoverable|recoverable|PCIe error
+固件转报的致命 PCIe 错误|fatal|fatal|PCIe error
+固件转报的可纠正内存错误（内存 CE 归内存那几项管，这里不降）|corrected|corrected|memory error
+EOF
+
+# 同一秒里一条可纠正 PCIe、一条可纠正内存都不带序号：分不开就整组照判 FAIL
+{
+  printf '[Mon Oct 19 19:15:44 2026] [Hardware Error]: event severity: corrected\n'
+  printf '[Mon Oct 19 19:15:44 2026] [Hardware Error]:   section_type: PCIe error\n'
+  printf '[Mon Oct 19 19:15:44 2026] [Hardware Error]: event severity: corrected\n'
+  printf '[Mon Oct 19 19:15:44 2026] [Hardware Error]:   section_type: memory error\n'
+} > "$RAW_DIR/dmesg-pre.txt"
+LAST_STATUS=""; verify_dmesg_boot
+check "没序号、同一秒混着内存记录 -> 宁严勿宽，FAIL" "FAIL" "$LAST_STATUS"
+
+# 内核自己的 AER（不走固件）：可纠正降 WARN，不可纠正照 FAIL
+printf '%s\n' \
+  '[Mon Aug  3 10:35:25 2026] pcieport 0000:00:01.4: AER: Corrected error received: 0000:03:00.0' \
+  '[Mon Aug  3 10:35:25 2026] nvme 0000:03:00.0: AER: PCIe Bus Error: severity=Corrected, type=Physical Layer, (Receiver ID)' \
+  > "$RAW_DIR/dmesg-pre.txt"
+LAST_STATUS=""; verify_dmesg_boot
+check "内核 AER 只报可纠正 -> WARN" "WARN" "$LAST_STATUS"
+printf '%s\n' \
+  '[Mon Aug  3 10:35:25 2026] pcieport 0000:00:01.4: AER: Uncorrected (Non-Fatal) error received: 0000:03:00.0' \
+  '[Mon Aug  3 10:35:25 2026] nvme 0000:03:00.0: AER: PCIe Bus Error: severity=Uncorrected (Non-Fatal), type=Transaction Layer, (Requester ID)' \
+  > "$RAW_DIR/dmesg-pre.txt"
+LAST_STATUS=""; verify_dmesg_boot
+check "内核 AER 不可纠正 -> FAIL" "FAIL" "$LAST_STATUS"
+
+# 压测期间那一项同一口径
+SAVE_RAW="$RAW_DIR"
+RAW_DIR="$TMP/dmesg-ce-post"; RUN_DIR="$RAW_DIR"; rm -rf "$RAW_DIR"; mkdir -p "$RAW_DIR"
+printf 'boot\n' > "$RAW_DIR/dmesg-pre.txt"
+{ printf 'boot\n'; cat "$DMESG_GHES_CE"; } > "$RAW_DIR/dmesg-post.txt"
+LAST_STATUS=""; LAST_DETAIL=""; verify_dmesg 2>/dev/null >/dev/null
+check "压测期间只有可纠正 PCIe 错误 -> WARN" "WARN" "$LAST_STATUS"
+check "  可纠正那部分单独留档" "17" "$(count_lines "$RAW_DIR/dmesg-corrected-pcie.txt")"
+RAW_DIR="$SAVE_RAW"; RUN_DIR="$SAVE_RAW"
+
+# ================================================================
+echo
 echo "=== 硬盘温度：没跑硬盘压测时不许说成「压测结束时」 ==="
 # 现场 99% 会跳过硬盘压测（客户不让往盘里写破坏性数据）。这时候盘并没有被压过，
 # 写"压测结束时温度"会让客户以为我们烤过盘。CPU/内存那一轮照样跑了十几分钟、
@@ -2010,6 +2110,116 @@ System Slot Information
 EOF
 LAST_STATUS=""; check_pcie_link
 check "插槽全空、只有板载设备 -> SKIP（没有需要判定的链路）" "SKIP" "$LAST_STATUS"
+
+# ================================================================
+echo
+echo "=== PCIe 链路：额定值按链路两头里小的那个算 ==="
+# 三张卡都取自真机 out 目录（1.10.3/1.10.4）：
+#   b3:00.0 RTX 3060（Gen4 卡）在 Gold 6226 的 Gen3 root port 上：只能跑 8GT/s，不是故障
+#   16:00.0 ConnectX-6（x16 卡）在电气 x8 的槽上：只能跑 x8，不是故障
+#   d9:00.0 KIOXIA NVMe：上游口 x4、卡 x4，实际只跑 x1 —— 两头都能跑 x4，照报
+RAW_DIR="$TMP/pcie-up"; RUN_DIR="$TMP/pcie-up"
+rm -rf "$RAW_DIR"; mkdir -p "$RAW_DIR"
+cat > "$RAW_DIR/lspci-vv.txt" <<'EOF'
+15:01.0 PCI bridge [0604]: Intel Corporation PCI Express Gen5 Port A [8086:352a] (rev 30) (prog-if 00 [Normal decode])
+	Bus: primary=15, secondary=16, subordinate=16, sec-latency=0
+	Capabilities: [40] Express (v2) Root Port (Slot+), MSI 00
+		LnkCap:	Port #1, Speed 32GT/s, Width x8, ASPM not supported
+		LnkSta:	Speed 16GT/s, Width x8
+		LnkCap2: Supported Link Speeds: 2.5-32GT/s, Crosslink- Retimer+ 2Retimers+ DRS-
+16:00.0 Ethernet controller [0200]: Mellanox Technologies MT28908 Family [ConnectX-6] [15b3:101b]
+	Capabilities: [60] Express (v2) Endpoint, MSI 00
+		LnkCap:	Port #0, Speed 16GT/s, Width x16, ASPM not supported
+		LnkSta:	Speed 16GT/s, Width x8 (downgraded)
+16:00.1 Ethernet controller [0200]: Mellanox Technologies MT28908 Family [ConnectX-6] [15b3:101b]
+	Capabilities: [60] Express (v2) Endpoint, MSI 00
+		LnkCap:	Port #0, Speed 16GT/s, Width x16, ASPM not supported
+		LnkSta:	Speed 16GT/s, Width x8 (downgraded)
+b2:00.0 PCI bridge [0604]: Intel Corporation Sky Lake-E PCI Express Root Port A [8086:2030] (rev 07) (prog-if 00 [Normal decode])
+	Bus: primary=b2, secondary=b3, subordinate=b3, sec-latency=0
+	Capabilities: [90] Express (v2) Root Port (Slot+), MSI 00
+		LnkCap:	Port #1, Speed 8GT/s, Width x16, ASPM L1, Exit Latency L1 <16us
+		LnkSta:	Speed 8GT/s, Width x16
+b3:00.0 VGA compatible controller [0300]: NVIDIA Corporation GA106 [GeForce RTX 3060 Lite Hash Rate] [10de:2504] (rev a1) (prog-if 00 [VGA controller])
+	Capabilities: [60] Express (v2) Legacy Endpoint, MSI 00
+		LnkCap:	Port #0, Speed 16GT/s, Width x16, ASPM L0s L1, Exit Latency L0s <1us, L1 <4us
+		LnkSta:	Speed 8GT/s (downgraded), Width x16
+d7:03.0 PCI bridge [0604]: Intel Corporation PCI Express Gen5 Port B [8086:352b] (rev 30) (prog-if 00 [Normal decode])
+	Bus: primary=d7, secondary=d9, subordinate=d9, sec-latency=0
+	Capabilities: [40] Express (v2) Root Port (Slot+), MSI 00
+		LnkCap:	Port #35, Speed 32GT/s, Width x4, ASPM not supported
+		LnkSta:	Speed 16GT/s, Width x1
+d9:00.0 Non-Volatile memory controller [0108]: KIOXIA Corporation NVMe SSD Controller Cx6 [1e0f:0007] (rev 01) (prog-if 02 [NVM Express])
+	Capabilities: [70] Express (v2) Endpoint, MSI 00
+		LnkCap:	Port #0, Speed 16GT/s, Width x4, ASPM not supported
+		LnkSta:	Speed 16GT/s, Width x1 (downgraded)
+EOF
+
+ups="$(pcie_upstream_caps "$RAW_DIR/lspci-vv.txt")"
+check "CX-6 的上游口是 x8 槽" "16:00.0|32|8" "$(printf '%s\n' "$ups" | grep '^16:00\.0|')"
+check "同一张卡的第二个功能号也认到同一个上游口" "16:00.1|32|8" "$(printf '%s\n' "$ups" | grep '^16:00\.1|')"
+check "3060 的上游口是 Gen3 root port" "b3:00.0|8|16" "$(printf '%s\n' "$ups" | grep '^b3:00\.0|')"
+check "KIOXIA 的上游口是 x4" "d9:00.0|32|4" "$(printf '%s\n' "$ups" | grep '^d9:00\.0|')"
+check "桥自己不输出" "0" "$(printf '%s\n' "$ups" | grep -cE '^(15:01\.0|b2:00\.0|d7:03\.0)\|' || true)"
+
+cat > "$RAW_DIR/dmidecode.txt" <<'EOF'
+Handle 0x0900, DMI type 9, 17 bytes
+System Slot Information
+	Designation: Slot1_CPU0
+	Type: x16 PCI Express 5
+	Current Usage: In Use
+	Bus Address: 0000:16:00.0
+
+Handle 0x0901, DMI type 9, 17 bytes
+System Slot Information
+	Designation: Slot2_CPU0
+	Type: x16 PCI Express 3
+	Current Usage: In Use
+	Bus Address: 0000:b3:00.0
+
+Handle 0x0902, DMI type 9, 17 bytes
+System Slot Information
+	Designation: NVMe_Slot3
+	Type: x4 PCI Express 5
+	Current Usage: In Use
+	Bus Address: 0000:d9:00.0
+EOF
+# 3060 被显卡压测加载过、全程复读最好也只有 8GT/s —— 只看卡自己的额定值就会判 WARN
+cat > "$RAW_DIR/pcie-link-samples.txt" <<'EOF'
+b3:00.0 8 16
+b3:00.0 8 16
+16:00.0 16 8
+d9:00.0 16 1
+EOF
+PCIE_LOADED_BDFS=""; pcie_mark_loaded b3:00.0
+LAST_STATUS=""; LAST_DETAIL=""; check_pcie_link
+check "只剩 KIOXIA 真降宽度 -> WARN" "WARN" "$LAST_STATUS"
+check "  KIOXIA x1（额定 x4）照报" "1" \
+      "$(printf '%s' "$LAST_DETAIL" | grep -c 'd9:00.0 .*宽度 x1（额定 x4）')"
+check "  Gen4 卡在 Gen3 平台上不许报速率不达标" "0" \
+      "$(printf '%s' "$LAST_DETAIL" | grep -c '速率 8GT/s（额定 16GT/s）')"
+check "  x16 卡在 x8 槽上不许报宽度不达标" "0" \
+      "$(printf '%s' "$LAST_DETAIL" | grep -c '宽度 x8（额定 x16）')"
+check "  但要说清这张卡受插槽限制（不判 ≠ 不说）" "1" \
+      "$(printf '%s' "$LAST_DETAIL" | grep -c '16:00.0 .*卡额定 x16 16GT/s，所在插槽最高 x8')"
+check "  3060 同样说清只能跑到插槽的 8GT/s" "1" \
+      "$(printf '%s' "$LAST_DETAIL" | grep -c 'b3:00.0 .*所在插槽最高 8GT/s')"
+check "raw 里保留卡自己的额定值" "1" \
+      "$(grep -c '^b3:00.0 .*卡额定 x16 16GT/s，上游口最高 8GT/s' "$RAW_DIR/pcie-link.txt")"
+
+# 去掉 KIOXIA 那一路之后，剩下两张都只是受插槽限制 -> PASS，说明照写
+sed -i 's/LnkSta:\tSpeed 16GT\/s, Width x1 (downgraded)/LnkSta:\tSpeed 16GT\/s, Width x4/' "$RAW_DIR/lspci-vv.txt"
+LAST_STATUS=""; LAST_DETAIL=""; check_pcie_link
+check "只受插槽限制、没有真降速 -> PASS" "PASS" "$LAST_STATUS"
+check "  PASS 里也写明哪几张受插槽限制" "1" \
+      "$(printf '%s' "$LAST_DETAIL" | grep -c '已跑满所在插槽的上限')"
+
+# 反方向：上游口比卡宽/快时不许把额定值抬高（卡 x8、槽 x16，跑 x8 就是满的）
+sed -i 's/Speed 32GT\/s, Width x4, ASPM/Speed 32GT\/s, Width x16, ASPM/' "$RAW_DIR/lspci-vv.txt"
+LAST_STATUS=""; LAST_DETAIL=""; check_pcie_link
+check "上游口比卡宽时，额定值仍是卡自己的" "0" \
+      "$(printf '%s' "$LAST_DETAIL" | grep -c 'd9:00.0')"
+PCIE_LOADED_BDFS=""
 
 # ================================================================
 echo
@@ -3547,6 +3757,38 @@ printf 'The test result is FAIL\nThe test extra info:\nLink Test 1\nEeprom test 
 check "没插网线、但 EEPROM 子项没过 -> 仍然 fail" "fail" \
       "$(nic_selftest_verdict "$TMP/nst-nolink-hw.txt" 0)"
 
+# ---- 自检卡住不返回：到点就走，不能把整轮测试一起卡死 ----
+# 现场两台不同的机器停在「Running on-NIC self-test」这一步，几分钟后被人重启，
+# 什么报告都没留下。网卡自检在内核里跑，卡住时信号收不掉，`timeout` 会陪着一起等。
+RAW_DIR="$TMP/nichang"; RUN_DIR="$TMP/nichang"
+rm -rf "$RAW_DIR"; mkdir -p "$RAW_DIR/nic" "$TMP/nichangbin"
+cat > "$TMP/nichangbin/ethtool" <<'EOF'
+#!/usr/bin/env bash
+# 忽略 TERM，模拟"信号送到了也没人理"的那种卡法
+[[ "${1:-}" == "-t" ]] && { trap '' TERM; sleep 6; printf 'The test result is PASS\n'; exit 0; }
+exit 1
+EOF
+chmod +x "$TMP/nichangbin/ethtool"
+_PATH_SAVE="$PATH"; PATH="$TMP/nichangbin:$PATH"
+net_phys_ifaces() { printf 'ens9f0\neno1\n'; }
+net_iface_has_carrier() { return 0; }
+NIC_SELFTEST_SECS=1
+_t0=$SECONDS
+LAST_STATUS=""; LAST_DETAIL=""; check_nic_selftest 2>/dev/null >/dev/null
+_dt=$(( SECONDS - _t0 ))
+check "自检卡住 -> 到点就走（两个口各等 1 秒，不许各等满 6 秒）" "yes" \
+      "$( (( _dt <= 7 )) && echo yes || echo "no(${_dt}s)")"
+check "  全部卡住 -> SKIP，不判故障" "SKIP" "$LAST_STATUS"
+check "  文案点出是哪几个口、超时没返回" "1" \
+      "$(printf '%s' "$LAST_DETAIL" | grep -c 'ens9f0、eno1）的自检超过 1 秒没有返回')"
+check "  原始记录里写明超时" "1" \
+      "$(grep -c 'TIMEOUT after 1s' "$RAW_DIR/nic/eno1-selftest.txt")"
+unset NIC_SELFTEST_SECS
+PATH="$_PATH_SAVE"
+unset -f net_phys_ifaces net_iface_has_carrier
+# shellcheck source=/dev/null
+source "$LIB/network.sh"
+
 # ---- 兜底那一层：没插网线的口，任何情况下都不判 FAIL ----
 #
 # 上面几条钉的是**纯函数**怎么拆子项。但那份名单是按我们见过的驱动列的，
@@ -3556,10 +3798,10 @@ check "没插网线、但 EEPROM 子项没过 -> 仍然 fail" "fail" \
 RAW_DIR="$TMP/nicselftest"; RUN_DIR="$TMP/nicselftest"
 rm -rf "$RAW_DIR"; mkdir -p "$RAW_DIR/nic" "$TMP/nicbin"
 
-# ⚠️ ethtool 必须做成 **PATH 上的一个假程序**，不能定义成 shell 函数：
-#    被测代码里写的是 `timeout 90 ethtool -t ...` —— `timeout` 只认得
-#    磁盘上的可执行文件，shell 函数它看不见，桩会被整个绕过去
-#    （第一版就是这么写的，结果自检读到空文件、判成 SKIP，用例全红）。
+# ⚠️ ethtool 做成 **PATH 上的一个假程序**，不定义成 shell 函数：
+#    1.11.13 之前被测代码写的是 `timeout 90 ethtool -t ...`，`timeout` 只认得
+#    磁盘上的可执行文件，shell 函数会被整个绕过去（第一版踩过）。现在改成后台
+#    直接跑 ethtool，函数也能用了，但下面那条"卡死"用例要的正是一个真进程。
 cat > "$TMP/nicbin/ethtool" <<'EOF'
 #!/usr/bin/env bash
 # 卡自己说 FAIL，但一条子项明细都拆不出来 —— 最坏的那种情况：
@@ -4211,6 +4453,25 @@ printf ' Product Serial        : To be filled by O.E.M.\n Board Serial : 0123456
 check "全是占位符时输出空（不能把 'To be filled by O.E.M.' 当序列号）" "" \
       "$(fru_serial "$TMP/fru-bogus.txt")"
 check "没有 BMC 时输出空" "" "$(fru_serial "$TMP/nope-fru.txt")"
+
+# BIOS 那头按定长字段存、尾巴补满空格时，和 BMC 是同一个号，不能报不一致
+# （真机 1.11.8：`SLM8315S02X` 后面跟了 13 个空格，白报一条 WARN）。
+sn_consistency_with() (
+  SYS="$1"
+  RAW_DIR="$TMP/sn-raw"; mkdir -p "$RAW_DIR"
+  printf ' Product Serial        : %s\n' "$2" > "$RAW_DIR/ipmi-fru.txt"
+  have() { [[ "$1" == dmidecode ]] || command -v "$1" >/dev/null 2>&1; }
+  dmidecode() { printf '%s\n' "$SYS"; }
+  metric_add() { :; }
+  result_add() { printf '%s|%s' "$3" "$4"; }
+  check_sn_consistency
+)
+check "BIOS 序列号尾部补空格时和 BMC 判一致" "PASS" \
+      "$(sn_consistency_with "SLM8315S02X             " "SLM8315S02X" | cut -d'|' -f1)"
+check "BIOS 序列号首尾空格不能印进结论" "no" \
+      "$(sn_consistency_with "  SLM8315S02X   " "SLM8315S02X" | grep -q 'SLM8315S02X ' && echo yes || echo no)"
+check "真不一致照样 WARN" "WARN" \
+      "$(sn_consistency_with "SLM8315S02X" "SLM8315S02Y" | cut -d'|' -f1)"
 
 echo
 echo "=== BMC SEL：按记录 ID 差分，事件方向不当严重级 ==="

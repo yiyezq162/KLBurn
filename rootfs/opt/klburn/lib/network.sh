@@ -650,6 +650,33 @@ net_iface_has_carrier() {
   [[ "$(cat "/sys/class/net/${1:-}/carrier" 2>/dev/null)" == "1" ]]
 }
 
+# nic_selftest_run <网口> <offline|online> <输出文件(追加)> -> 0 跑完 / 124 超时
+#
+# ⚠️ 不能用 `timeout 90 ethtool -t`。网卡自检是驱动在内核里跑的，卡住时 ethtool
+#    停在不可中断的系统调用里，SIGTERM、SIGKILL 都收不掉 —— 而 timeout 发完信号
+#    还要**等它退出**，于是跟着一起卡死。现场两台不同的机器（1.10.0 EPYC 7542、
+#    1.10.4 Gold 6126）都停在「Running on-NIC self-test」这一行，平时这一步
+#    十几秒就完，那两次几分钟后被人重启，整轮什么报告都没留下。
+#    所以放到后台、自己数秒，到点发 SIGKILL 就走，**不等**它，后面的测试照常跑。
+# 秒数可以用 NIC_SELFTEST_SECS 改（测试用），默认 90。
+nic_selftest_run() {
+  local ifn="$1" mode="$2" f="$3" secs="${NIC_SELFTEST_SECS:-90}" pid i=0
+  ethtool -t "$ifn" "$mode" >> "$f" 2>&1 &
+  pid=$!
+  while kill -0 "$pid" 2>/dev/null && (( i < secs )); do
+    sleep 1; i=$(( i + 1 ))
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -KILL "$pid" 2>/dev/null || true
+    disown "$pid" 2>/dev/null || true
+    printf '\n(TIMEOUT after %ss: ethtool -t %s %s did not return; left behind, not waited for)\n' \
+      "$secs" "$ifn" "$mode" >> "$f"
+    return 124
+  fi
+  wait "$pid" 2>/dev/null || true
+  return 0
+}
+
 check_nic_selftest() {
   local ifaces=() ifn
   while read -r ifn; do [[ -n "$ifn" ]] && ifaces+=("$ifn"); done < <(net_phys_ifaces)
@@ -669,9 +696,12 @@ check_nic_selftest() {
   for ifn in "${ifaces[@]}"; do ip link set "$ifn" up 2>/dev/null || true; done
   sleep 2
 
-  local n_pass=0 n_fail=0 n_unsup=0 n_link=0 n_retest=0
-  local bad="" nolink="" retest="" v f carrier
+  local n_pass=0 n_fail=0 n_unsup=0 n_link=0 n_retest=0 n_hung=0
+  local bad="" nolink="" retest="" hung="" v f carrier rc idx=0
   for ifn in "${ifaces[@]}"; do
+    idx=$(( idx + 1 ))
+    # 一个口一行进度：这一步卡住时，现场能看到是哪个口，而不是只有开头那一行
+    info "  NIC self-test ${ifn} (${idx}/${#ifaces[@]}) ..."
     f="$RAW_DIR/nic/${ifn}-selftest.txt"
     # ⚠️ 载波状态要在**自检之前**读。offline 自检自己会把链路踢下去，
     #    跑完再读的话，一个插着网线的口也会显示成"没插" —— 那就把
@@ -679,10 +709,18 @@ check_nic_selftest() {
     if net_iface_has_carrier "$ifn"; then carrier=1; else carrier=0; fi
     # 有的驱动只实现 online 自检；offline 不支持时退一步再试一次。
     # 两次都不行就是这个驱动不提供自检。
-    { timeout 90 ethtool -t "$ifn" offline 2>&1 || true; } > "$f"
-    if [[ "$(nic_selftest_verdict "$f" "$carrier")" == "unsupported" ]]; then
-      { printf '(offline unsupported, retrying online)\n'
-        timeout 90 ethtool -t "$ifn" online 2>&1 || true; } >> "$f"
+    : > "$f"
+    rc=0
+    nic_selftest_run "$ifn" offline "$f" || rc=$?
+    if (( rc == 0 )) && [[ "$(nic_selftest_verdict "$f" "$carrier")" == "unsupported" ]]; then
+      printf '(offline unsupported, retrying online)\n' >> "$f"
+      nic_selftest_run "$ifn" online "$f" || rc=$?
+    fi
+    # 超时的口：卡在哪儿说不清（驱动、固件、还是卡），不判故障，单独记一笔
+    if (( rc != 0 )); then
+      warn "NIC self-test on ${ifn} did not return in ${NIC_SELFTEST_SECS:-90}s - skipped, continuing"
+      n_hung=$(( n_hung + 1 )); hung="${hung}${hung:+、}${ifn}"
+      continue
     fi
     v="$(nic_selftest_verdict "$f" "$carrier")"
 
@@ -718,6 +756,8 @@ check_nic_selftest() {
 
   local extra=""
   (( n_unsup > 0 )) && extra="；另有 ${n_unsup} 个网口的驱动不提供自检功能，不影响整机结论"
+  (( n_hung > 0 )) && extra="${extra}；另有 ${n_hung} 个网口（${hung}）的自检超过 ${NIC_SELFTEST_SECS:-90} 秒\
+没有返回，已跳过、未作结论，建议现场留意这几个口"
 
   if (( n_fail > 0 )); then
     result_add "check_nic_selftest" "网卡自检" "$ST_FAIL" \
@@ -743,6 +783,10 @@ check_nic_selftest() {
     result_add "check_nic_selftest" "网卡自检" "$ST_PASS" \
       "${n_pass} 个网口自带的自检全部通过（由网卡自身完成并给出结论，不依赖网线与对端设备）${extra}" \
       "raw/nic/"
+  elif (( n_hung > 0 )); then
+    result_add "check_nic_selftest" "网卡自检" "$ST_SKIP" \
+      "${n_hung} 个网口（${hung}）的自检超过 ${NIC_SELFTEST_SECS:-90} 秒没有返回，已跳过，\
+本项未作结论，建议现场留意这几个口。此项不影响整机结论。" "raw/nic/"
   else
     result_add "check_nic_selftest" "网卡自检" "$ST_SKIP" \
       "本机网口的驱动不提供自检功能，本项未做核对。此项不影响整机结论。" "raw/nic/"

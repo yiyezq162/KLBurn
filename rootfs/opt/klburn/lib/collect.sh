@@ -1283,6 +1283,54 @@ pcie_link_scan() {
   ' "$f"
 }
 
+# ---------------------------------------------------------------- 插槽那一头能跑多少
+#
+# 一条链路两头各有一个 LnkCap，实际能协商到的是**两头里小的那个**。
+# 只拿卡自己的额定值比，平台本身跑不到的部分也会被当成"没插好"：
+#   30044771466  Gold 6226（Gen3 平台）+ RTX 3060（Gen4 卡）
+#                root port LnkCap 8GT/s x16，卡 LnkCap 16GT/s x16 → 报「速率 8GT/s（额定 16GT/s）」
+#   24003732DHB00801  6530 + ConnectX-6（x16 卡）插在电气 x8 的槽
+#                root port LnkCap 32GT/s x8，卡 LnkCap 16GT/s x16 → 报「宽度 x8（额定 x16）」
+# 两条都写着"建议重新插拔"，可插拔一百次也还是这个数（1.11.13 前 12 条 PCIe WARN 里 6 条是这种）。
+# 反过来 KIOXIA 那块盘：上游口 LnkCap x4、实际 x1 —— 两头都能跑 x4 却只跑了 x1，照报。
+#
+# 只看**直接相连的那个口**（secondary 总线等于设备所在总线的桥）：链路就在这两头之间。
+# 中间隔着 PCIe switch 时，switch 上行口的瓶颈是另一条链路的事，不在这里判。
+#
+# pcie_upstream_caps <lspci-vv文件> -> 每行 "BDF|上游口额定速率|上游口额定宽度"，
+# 找不到上游口或上游口没给 LnkCap 的设备不输出（调用方按"只有卡自己的额定值"处理）。
+pcie_upstream_caps() {
+  local f="${1:-$RAW_DIR/lspci-vv.txt}"
+  [[ -f "$f" ]] || return 0
+  awk '
+    function busof(b,   p, k) { k = split(b, p, ":"); return p[k - 1] }
+    /^[0-9a-f]+(:[0-9a-f]+)+\.[0-9a-f] / {
+      bdf = $1; order[++n] = bdf
+      isbr[bdf] = ($0 ~ /\[0604\]: /) ? 1 : 0
+      next
+    }
+    bdf != "" && /Bus: primary=/ {
+      if (isbr[bdf] && match($0, /secondary=[0-9a-f]+/)) sec[substr($0, RSTART + 10, RLENGTH - 10)] = bdf
+      next
+    }
+    # 带冒号，和 pcie_link_scan 一样不能吃进 LnkCap2:
+    bdf != "" && /LnkCap:/ && !(bdf in capsp) {
+      if (match($0, /Speed [0-9.]+GT\/s/)) { s = substr($0, RSTART + 6, RLENGTH - 6); sub(/GT\/s/, "", s); capsp[bdf] = s }
+      if (match($0, /Width x[0-9]+/))      capw[bdf] = substr($0, RSTART + 7, RLENGTH - 7)
+      next
+    }
+    END {
+      for (i = 1; i <= n; i++) {
+        b = order[i]
+        if (isbr[b]) continue
+        up = sec[busof(b)]
+        if (up == "" || capsp[up] == "" || capw[up] == "") continue
+        printf "%s|%s|%s\n", b, capsp[up], capw[up]
+      }
+    }
+  ' "$f"
+}
+
 # ---------------------------------------------------------------- 板载 vs 插槽
 #
 # 1.7.4 那台海光：板载千兆口协商到 x2（额定 x4），报告里报了个 WARN。
@@ -1550,13 +1598,32 @@ check_pcie_link() {
     slot_of["$sb"]="$sw"; slot_name["$sb"]="$sn"
   done < <(pcie_slot_map)
 
+  # BDF -> 直接相连的上游口能跑多少（见 pcie_upstream_caps）
+  local -A up_sp=() up_w=()
+  local ub usp uw
+  while IFS='|' read -r ub usp uw; do
+    [[ -n "$ub" ]] || continue
+    up_sp["$ub"]="$usp"; up_w["$ub"]="$uw"
+  done < <(pcie_upstream_caps)
+
   local samples="$RAW_DIR/pcie-link-samples.txt"
-  local slot_total=0 board_total=0 degraded=() board_degraded=() unjudged=()
+  local slot_total=0 board_total=0 degraded=() board_degraded=() unjudged=() capped=()
   local bdf name capsp capw stasp staw
   : > "$RAW_DIR/pcie-link.txt"
   while IFS='|' read -r bdf name capsp capw stasp staw; do
     [[ -n "$bdf" ]] || continue
     local where="${slot_of[$bdf]:-unknown}"
+
+    # 额定值取链路两头里小的那个：卡比插槽能跑的快/宽，多出来的那部分本来就用不上，
+    # 不能算"没插好"。卡自己的额定值留着，raw 里和客户结论里都照写。
+    local card_sp="$capsp" card_w="$capw" lim=""
+    local usp="${up_sp[$bdf]:-}" uw="${up_w[$bdf]:-}"
+    if [[ "$uw" =~ ^[0-9]+$ && "$capw" =~ ^[0-9]+$ ]] && (( uw < capw )); then
+      capw="$uw"; lim="x${uw}"
+    fi
+    if [[ -n "$usp" ]] && awk -v a="$usp" -v b="$capsp" 'BEGIN{exit !(a+0 < b+0 && a+0 > 0)}'; then
+      capsp="$usp"; lim="${lim}${lim:+ }${usp}GT/s"
+    fi
 
     # 全程最好的一次读数：空闲快照和采样器攒下来的加载态读数，取大的那个
     local bsp bw nsmp
@@ -1596,6 +1663,7 @@ check_pcie_link() {
     [[ -n "$why_idle" ]] && \
       note="${note}${note:+；}${why_idle}（本轮未加载这张卡，速率不作结论）"
     [[ -n "$note" ]] || note="满足额定值"
+    [[ -n "$lim" ]] && note="${note}（卡额定 x${card_w} ${card_sp}GT/s，上游口最高 ${lim}，按上游口核对）"
     printf '%-12s %-8s %-22s cap=x%-3s %-6sGT/s  idle=x%-3s %-6sGT/s  best=x%-3s %-6sGT/s  n=%-4s load=%s  %s\n' \
       "$bdf" "$where" "${slot_name[$bdf]:--}" "$capw" "$capsp" \
       "$staw" "$stasp" "$bw" "$bsp" "$nsmp" "$loaded" "$note" \
@@ -1617,6 +1685,7 @@ check_pcie_link() {
       if [[ -n "$why_idle" ]]; then
         unjudged+=("${bdf} ${name}：${why_idle}")
       fi
+      [[ -n "$lim" ]] && capped+=("${bdf} ${name}：卡额定 x${card_w} ${card_sp}GT/s，所在插槽最高 ${lim}")
     else
       board_total=$((board_total+1))
       [[ -n "$why" ]] && board_degraded+=("${bdf}")
@@ -1643,6 +1712,13 @@ check_pcie_link() {
 空闲时主动降速是设备正常的省电行为，加载后会自动回满，仅凭空闲读数无法判断，\
 故本项不对它们的速率作出结论（链路宽度不受此影响，已照常核对）"
 
+  # 卡比插槽能跑的快/宽，按插槽上限核对的那几张。不是故障，但客户该知道
+  # 这张卡在这台机器上只能跑到插槽的上限（比如 x16 的卡用着 x8 的带宽）。
+  local cap_txt=""
+  (( ${#capped[@]} > 0 )) && cap_txt="另有 $(printf '%s；' "${capped[@]}")\
+这几张卡已跑满所在插槽的上限，按插槽能力核对。插槽本身的规格决定了它们用不到卡的全部带宽，\
+重新插拔不会改变；如需满速请换到规格更高的插槽。"
+
   if (( ${#degraded[@]} > 0 )); then
     result_add "check_pcie_link" "PCIe 链路" "$ST_WARN" \
       "$(printf '%s；' "${degraded[@]}")共检查 ${slot_total} 张插槽上的扩展卡。\
@@ -1650,13 +1726,13 @@ check_pcie_link() {
 已排除空闲降速这一正常的省电行为。链路没跑到额定值会直接砍掉一半带宽，\
 常见原因：卡没插到底、插在了电气通道更少的槽位、转接板/riser 信号质量不好，\
 建议重新插拔确认。（板载集成设备的链路宽度由主板走线决定，\
-不属于装配问题，不参与本项判定。）${unj_txt}" \
+不属于装配问题，不参与本项判定。）${unj_txt}${unj_txt:+。}${cap_txt}" \
       "raw/pcie-link.txt"
   elif (( ${#unjudged[@]} > 0 )); then
     # 达标的都达标了，剩下的只有"没有加载态读数、判不了"的那几张
     result_add "check_pcie_link" "PCIe 链路" "$ST_PASS" \
       "共检查 ${slot_total} 张插槽上的扩展卡，其余各张的链路宽度与速率均达到额定值\
-（板载集成设备的链路宽度由主板走线决定，不参与本项判定）${unj_txt}。" \
+（板载集成设备的链路宽度由主板走线决定，不参与本项判定）${unj_txt}。${cap_txt}" \
       "raw/pcie-link.txt"
   elif (( slot_total == 0 )); then
     result_add "check_pcie_link" "PCIe 链路" "$ST_SKIP" \
@@ -1667,7 +1743,7 @@ check_pcie_link() {
     result_add "check_pcie_link" "PCIe 链路" "$ST_PASS" \
       "${slot_total} 张插槽上的扩展卡，链路宽度与速率均达到额定值\
 （读数取自本轮测试全程持续复读中最好的一次，已排除空闲降速这一正常的省电行为；\
-板载集成设备的链路宽度由主板走线决定，不参与本项判定）。" "raw/pcie-link.txt"
+板载集成设备的链路宽度由主板走线决定，不参与本项判定）。${cap_txt}" "raw/pcie-link.txt"
   fi
 }
 

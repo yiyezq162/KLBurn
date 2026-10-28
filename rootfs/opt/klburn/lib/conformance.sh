@@ -1160,6 +1160,10 @@ check_sn_consistency() {
   if have dmidecode; then
     dmi_sn="$(dmidecode -s system-serial-number 2>/dev/null | grep -v '^#' | head -1)"
   fi
+  # 和 fru_serial 一样去掉首尾空白。有的 BIOS 把序列号按定长字段存，尾巴补满空格
+  # （真机 1.11.8：`SLM8315S02X` 后面跟 13 个空格），BMC 那头已经裁过，
+  # 这边不裁就是同一个号自己和自己"不一致"，白报一条 WARN。
+  dmi_sn="${dmi_sn#"${dmi_sn%%[![:space:]]*}"}"; dmi_sn="${dmi_sn%"${dmi_sn##*[![:space:]]}"}"
   local bmc_sn; bmc_sn="$(fru_serial "$RAW_DIR/ipmi-fru.txt")"
 
   local dmi_ok=1 bmc_ok=1

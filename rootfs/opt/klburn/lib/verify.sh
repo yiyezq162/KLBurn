@@ -243,6 +243,11 @@ dmesg_error_family() {
       printf '显卡/扩展卡从 PCIe 总线上掉线' ;;
     *"in FAULT state"*|*"killing adapter"*|*"reset adapter never cleared"*|*"Reset failed"*)
       printf '存储控制器/阵列卡固件进入故障状态' ;;
+    # 带 {序号} 的是固件经 APEI/GHES 转报的记录，可能是内存、PCIe、处理器任何一类，
+    # 不能一律叫 MCE —— 1.10.7 两台海光 3350 的 root port 可纠正 PCIe 错误
+    # 被写成「CPU 机器检查异常（MCE）644 条」，客户读成 CPU 坏了。
+    *"}[Hardware Error]"*|*"] [Hardware Error]"*)
+      printf '固件上报的硬件错误' ;;
     *"Machine Check"*|*"Hardware Error"*)
       printf 'CPU 机器检查异常（MCE）' ;;
     *"EDAC MC"*" CE "*|*"EDAC MC"*" UE "*|*Uncorrected*|*uncorrectable*)
@@ -311,6 +316,85 @@ dmesg_error_summary() {
   fi
 }
 
+# dmesg_corrected_pcie_text <可纠正PCIe文件> <条数> -> 只有这类错误时的 WARN 文案
+# 和 verify_aer 那句同一口径；带上涉及哪几个口，排查的人不用再翻原文。
+dmesg_corrected_pcie_text() {
+  local f="$1" n="$2" devs
+  devs="$(grep -oE '[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-9a-f]' "$f" 2>/dev/null \
+          | sed 's/^0000://' | sort -u | head -6 | paste -sd '、' -)"
+  printf '只有可纠正的 PCIe 链路错误（%s 条日志%s）。' "$n" "${devs:+，涉及 ${devs}}"
+  printf '可纠正错误会被链路层自动重传，不影响数据正确性；少量出现在长链路或转接板上属常见现象，'
+  printf '持续增长则建议检查板卡是否插到位、转接板信号质量是否正常。'
+}
+
+# ---------------------------------------------------------------- 可纠正的 PCIe 错误
+#
+# 可纠正的 PCIe 错误由链路层自动重传纠正，不影响数据正确性。「PCIe 错误计数复查」
+# （verify_aer）对它判的是 WARN，architecture §6 的表里也是这么写的。可同一批错误
+# 进了内核日志，这里命中即 FAIL —— 1.10.7 两台海光 3350 的 root port 00:01.2
+# 报了 48/67 次物理层 Receiver Error，一项说"不影响数据正确性"判 WARN，
+# 另一项判 FAIL，报告自相矛盾。
+#
+# 所以命中的行再分一次：**只有**可纠正 PCIe 错误时降成 WARN，和计数复查同一口径；
+# 混着任何别的硬件错误照样 FAIL。扫描关键字一条不改（"AER: Corrected error
+# received" 照样命中，测试里有断言钉着），改的只是命中之后怎么下结论。
+#
+# 认两种来源，全都只看命中的那几行自己，不靠上下文猜：
+#   固件转报（GHES）：同一个 {序号} 是同一条记录；开机最早那条可能不带序号
+#     （1.10.7 海光 3350 真机），那就按同一个时间戳归成一条。记录里只有 PCIe 段、
+#     event severity 全是 info/corrected、且没有 recoverable/fatal 的才算可纠正 ——
+#     同一秒里混进一条内存/处理器记录，整组照判 FAIL，宁严勿宽。
+#     记录里的 device_id 是出错的口，紧随其后同一个口打的 aer_status /
+#     aer_layer 两行归到这条记录。
+#   内核自己的 AER：「Corrected error received」和「severity=Corrected」两种原话，
+#     同一个设备随后的 aer_status / aer_layer 行跟着它走。
+# 别的（不可纠正、DPC、can't recover、掉总线、GHES 内存/处理器记录）一律留在 FAIL 那边。
+#
+# dmesg_split_corrected_pcie <命中文件> <其余硬件错误输出> <可纠正PCIe输出>
+dmesg_split_corrected_pcie() {
+  local in="$1" fail="$2" corr="$3"
+  : > "$fail"; : > "$corr"
+  [[ -f "$in" ]] || return 0
+  awk -v FAIL="$fail" -v CORR="$corr" '
+    # 记录键：有 {序号} 用序号，没有就用行首时间戳（"mce: [Hardware Error]" 是 MCE，不归这里）
+    function seqof(l) {
+      if (match(l, /\{[0-9]+\}\[Hardware Error\]/)) return "s" substr(l, RSTART + 1, index(substr(l, RSTART), "}") - 2)
+      if (match(l, /^\[[^]]*\] \[Hardware Error\]:/)) return "t" substr(l, 1, index(l, "]"))
+      return ""
+    }
+    function devof(l) { return match(l, /[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-9a-f]/) ? substr(l, RSTART, RLENGTH) : "" }
+    NR == FNR {
+      q = seqof($0); if (q == "") next
+      if ($0 ~ /section_type: PCIe error|fru_text: PcieError/) pcie[q] = 1
+      else if ($0 ~ /section_type:/) hard[q] = 1
+      if (match($0, /event severity: [a-z]+/)) {
+        v = substr($0, RSTART + 16, RLENGTH - 16)
+        if (v != "info" && v != "corrected") hard[q] = 1
+        sev[q] = 1
+      }
+      if ($0 ~ /type: (recoverable|fatal)/) hard[q] = 1
+      if ($0 ~ /device_id: [0-9a-f]{4}:/) gdev[q] = devof($0)
+      next
+    }
+    {
+      q = seqof($0); d = devof($0); c = 0
+      if (q != "") {
+        c = (pcie[q] && sev[q] && !hard[q])
+        if (gdev[q] != "") last[gdev[q]] = c
+      } else if ($0 ~ /AER: (Multiple )?Corrected error received/) {
+        c = 1
+      } else if ($0 ~ /severity=Corrected/) {
+        c = 1; if (d != "") last[d] = 1
+      } else if ($0 ~ /severity=/) {
+        if (d != "") last[d] = 0
+      } else if ($0 ~ /AER: aer_(status|layer|mask)/ && d != "" && (d in last)) {
+        c = last[d]
+      }
+      print > (c ? CORR : FAIL)
+    }
+  ' "$in" "$in"
+}
+
 # dmesg_scan_hw_errors <输入日志> <输出文件>
 # 抽成纯函数，好让回归测试直接拿真实日志喂它，见 tests/test-hw-checks.sh
 dmesg_scan_hw_errors() {
@@ -376,10 +460,16 @@ verify_dmesg_boot() {
   fi
 
   dmesg_scan_hw_errors "$RAW_DIR/dmesg-pre.txt" "$RAW_DIR/dmesg-errors-boot.txt"
-  local n; n="$(count_lines "$RAW_DIR/dmesg-errors-boot.txt")"
+  # 可纠正的 PCIe 错误单独拎出来（见 dmesg_split_corrected_pcie），n 只数其余的
+  local boot_hard; boot_hard="$(mktemp)"
+  dmesg_split_corrected_pcie "$RAW_DIR/dmesg-errors-boot.txt" \
+    "$boot_hard" "$RAW_DIR/dmesg-corrected-pcie-boot.txt"
+  local n; n="$(count_lines "$boot_hard")"
+  local nc; nc="$(count_lines "$RAW_DIR/dmesg-corrected-pcie-boot.txt")"
+  [[ -s "$RAW_DIR/dmesg-corrected-pcie-boot.txt" ]] || rm -f "$RAW_DIR/dmesg-corrected-pcie-boot.txt"
 
   if (( n > 0 )); then
-    local sample; sample="$(dmesg_error_summary "$RAW_DIR/dmesg-errors-boot.txt" "$n")"
+    local sample; sample="$(dmesg_error_summary "$boot_hard" "$n")"
     # 同一张坏阵列卡会在这里和「阵列卡」那一项各判一次 FAIL。两条都对，
     # 但报告抬头写着"失败 2 项"，客户读成两处独立故障 —— 明明是一件事。
     # 两个条件同时成立才点这一句：collect_raid 确认过卡有问题（不是我们缺工具），
@@ -393,10 +483,15 @@ verify_dmesg_boot() {
     result_add "verify_dmesg_boot" "开机内核日志复查" "$ST_FAIL" \
       "开机与硬件采集阶段内核日志出现硬件错误（这些发生在压测开始之前，\
 说明机器在上电初始化时就有硬件异常）。${sample}${same:+。${same}}" "raw/dmesg-errors-boot.txt"
+  elif (( nc > 0 )); then
+    result_add "verify_dmesg_boot" "开机内核日志复查" "$ST_WARN" \
+      "开机与硬件采集阶段内核日志$(dmesg_corrected_pcie_text "$RAW_DIR/dmesg-corrected-pcie-boot.txt" "$nc")" \
+      "raw/dmesg-corrected-pcie-boot.txt"
   else
     result_add "verify_dmesg_boot" "开机内核日志复查" "$ST_PASS" \
       "开机与硬件采集阶段无硬件错误日志" "raw/dmesg-pre.txt"
   fi
+  rm -f "$boot_hard"
 }
 
 verify_dmesg() {
@@ -412,16 +507,26 @@ verify_dmesg() {
   fi
 
   dmesg_scan_hw_errors "$RAW_DIR/dmesg-delta.txt" "$RAW_DIR/dmesg-errors.txt"
+  local hard; hard="$(mktemp)"
+  dmesg_split_corrected_pcie "$RAW_DIR/dmesg-errors.txt" \
+    "$hard" "$RAW_DIR/dmesg-corrected-pcie.txt"
 
-  local n; n="$(count_lines "$RAW_DIR/dmesg-errors.txt")"
+  local n; n="$(count_lines "$hard")"
+  local nc; nc="$(count_lines "$RAW_DIR/dmesg-corrected-pcie.txt")"
+  [[ -s "$RAW_DIR/dmesg-corrected-pcie.txt" ]] || rm -f "$RAW_DIR/dmesg-corrected-pcie.txt"
 
   if (( n > 0 )); then
-    local sample; sample="$(dmesg_error_summary "$RAW_DIR/dmesg-errors.txt" "$n")"
+    local sample; sample="$(dmesg_error_summary "$hard" "$n")"
     result_add "verify_dmesg" "内核日志复查" "$ST_FAIL" \
       "压测期间内核日志出现硬件错误。${sample}" "raw/dmesg-errors.txt"
+  elif (( nc > 0 )); then
+    result_add "verify_dmesg" "内核日志复查" "$ST_WARN" \
+      "压测期间内核日志$(dmesg_corrected_pcie_text "$RAW_DIR/dmesg-corrected-pcie.txt" "$nc")" \
+      "raw/dmesg-corrected-pcie.txt"
   else
     result_add "verify_dmesg" "内核日志复查" "$ST_PASS" "压测期间无硬件错误日志" "raw/dmesg-delta.txt"
   fi
+  rm -f "$hard"
 }
 
 # ================================================================
