@@ -23,7 +23,7 @@ git tag -l --sort=version:refname
 `v1.9.3` `v1.9.4` `v1.9.5` `v1.9.6` `v1.9.7` `v1.9.8` `v1.9.9` `v1.10.0`
 `v1.10.1` `v1.10.2` `v1.10.3` `v1.10.4` `v1.10.5` `v1.10.6` `v1.10.7`。
 
-另有候选 tag：`v1.11.2` `v1.11.3` `v1.11.5` `v1.11.6` `v1.11.7` `v1.11.8` `v1.11.11`；候选 tag 不等于 GitHub Release 或公开发布。
+另有候选 tag：`v1.11.2` `v1.11.3` `v1.11.5` `v1.11.6` `v1.11.7` `v1.11.8` `v1.11.11` `v1.11.12`；候选 tag 不等于 GitHub Release 或公开发布。
 
 ## v1.11.12（候选版本）
 
@@ -38,6 +38,13 @@ git tag -l --sort=version:refname
   名单：内存条一批全写 `12345678` 仍判「序列号重复」。BIOS/BMC 序列号一致性
   核对同样按整机这一级判占位符。
 - 新增 `serial-fieldname`、`serial-sequential`、`serial-sequential-py` 三条变异。
+- full/mem 从同一干净提交 `4160056` 在 bero 构建，annotated tag `v1.11.12`
+  指向该提交；盘内 `GIT_COMMIT` 两版均为 `4160056`，无 dirty 标记。未推送、
+  未发布 Release。源码 2172/0，变异 149 抓住、0 逃逸、0 施加失败；full 固件/依赖
+  52/0、QEMU 冒烟 10/0、完整写盘 32/0；mem 固件/工具边界 55/0、冒烟 25/0。
+  真机、UEFI、Secure Boot 为 NOT_RUN。首轮测试因 systemd 单元缺 `HOME`
+  （`build/config.sh` 在 `set -u` 下读它）红 5 项，首轮构建因清华镜像下载源 ISO
+  中途断开失败；补 `HOME`、改从 releases.ubuntu.com 续传并按固定 sha256 核对后重跑通过。
 
 ## v1.11.11（公开预发布候选）
 
