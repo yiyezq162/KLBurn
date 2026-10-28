@@ -23,7 +23,7 @@ git tag -l --sort=version:refname
 `v1.9.3` `v1.9.4` `v1.9.5` `v1.9.6` `v1.9.7` `v1.9.8` `v1.9.9` `v1.10.0`
 `v1.10.1` `v1.10.2` `v1.10.3` `v1.10.4` `v1.10.5` `v1.10.6` `v1.10.7`。
 
-另有候选 tag：`v1.11.2` `v1.11.3` `v1.11.5` `v1.11.6` `v1.11.7` `v1.11.8` `v1.11.11` `v1.11.12`；候选 tag 不等于 GitHub Release 或公开发布。
+另有候选 tag：`v1.11.2` `v1.11.3` `v1.11.5` `v1.11.6` `v1.11.7` `v1.11.8` `v1.11.11` `v1.11.12` `v1.11.13`；候选 tag 不等于 GitHub Release 或公开发布。
 
 ## v1.11.13（候选版本）
 
@@ -46,6 +46,16 @@ git tag -l --sort=version:refname
   每个口打一行进度。1.10.0、1.10.4 各有一台停在这一步被现场重启、整轮无报告。
 - 新增 `sn-dmi-untrimmed`、`pcie-ignore-upstream`、`dmesg-corrected-pcie-fail`、
   `nic-selftest-waits` 四条变异。
+- full/mem 从同一干净提交 `0054efa` 在 bero 构建，annotated tag `v1.11.13`
+  指向该提交；盘内 `GIT_COMMIT` 两版均为 `0054efa`，无 dirty 标记。未推送、
+  未发布 Release。源码 2213/0，变异 153 抓住、0 逃逸、0 施加失败；full 固件/依赖
+  52/0、QEMU 冒烟 10/0、完整写盘 32/0；mem 固件/工具边界 55/0、冒烟 25/0。
+  full SHA256 `3b1291f666ba1fa27311d9b3c1ff6ad396adfbd28aac9dfd504f4935318b62b9`，
+  mem SHA256 `141ef5260b5a1736193eefd2fa0db5eecc76a1bfbdd11930060c4a6405abdce9`。
+  真机、UEFI、Secure Boot 为 NOT_RUN；四处修复只经源码夹具（取自真机原文）和
+  QEMU 验证，尚未在对应真机上复测。首轮发布在变异阶段停下：网卡/内核日志改动
+  使 `dmesg-raw-dump` 的锚点在开机、压测两处各出现一次，施加失败 1 条，未进入构建；
+  开机那处改名后重跑通过，原始日志保留在构建机 `rel-1.11.13/attempt1/`。
 
 ## v1.11.12（候选版本）
 
