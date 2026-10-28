@@ -11,7 +11,7 @@
 # ⚠️ 改完脚本要「先 bump 再构建」。0.3.0 就栽过一次：ISO 构建完之后又改了
 # core.sh/collect.sh 却没动版本号，于是现场那根盘自称 0.3.0、跑的却是修复前的
 # 代码（lshw 卡满 90s、屏幕上冒 Killed），对着仓库怎么看都对不上。
-KLBURN_VERSION="1.11.13"
+KLBURN_VERSION="1.11.14"
 
 # ================================================================
 # 版本（edition）：这张盘是整机全测盘，还是内存专用盘
@@ -322,6 +322,8 @@ PKGS_DIAG=(
 # 不装 ntpdate——Ubuntu 早就把它从源里拿掉了，写进包列表会导致整个装包失败。
 PKGS_NET=(
   isc-dhcp-client iputils-ping iproute2 chrony
+  # 平台私有构建把本轮日志走 HTTPS 传回平台要用的根证书
+  ca-certificates
 )
 # 压测类
 PKGS_STRESS=(

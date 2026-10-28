@@ -85,6 +85,15 @@ def prepare(args):
         data["logo_sha256"] = ""
     brand_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
     module.load_brand(brand_path)
+    upload = None
+    if args.upload_config:
+        # Platform builds only. Read from a file so the token never shows up in
+        # argv; validated by the same source's build/branding.py that the ISO
+        # build uses, and committed only into this private workspace.
+        upload = module.load_upload(args.upload_config)
+        upload_path = source / "build/platform-upload.json"
+        upload_path.write_text(json.dumps(upload, indent=2) + "\n", encoding="utf-8", newline="\n")
+        upload_path.chmod(0o600)
     digest = module.constants(data, "full")["BRAND_SHA256"]
     config = source / "build/config.sh"
     content = config.read_text(encoding="utf-8")
@@ -95,7 +104,8 @@ def prepare(args):
     content = content[:match.start()] + 'KLBURN_VERSION="' + version + '"' + content[match.end():]
     config.write_text(content, encoding="utf-8", newline="\n")
     provenance = {"upstream_commit": commit, "version": version, "branding_sha256": digest,
-                  "official": False, "publication": "disabled"}
+                  "official": False, "publication": "disabled",
+                  "log_upload": bool(upload), "platform_build_id": upload["build_id"] if upload else ""}
     (source / "build/custom-build.json").write_text(json.dumps(provenance, indent=2) + "\n", encoding="utf-8", newline="\n")
     configure_custom_identity(source)
     run(["git", "add", "build"], source)
@@ -109,6 +119,8 @@ def prepare(args):
         raise ValueError("工作区出现未提交修改；停止构建，保留现场")
     print("已生成独立定制工作区：", workspace)
     print("定制版本：", version, "；不会推送或上传任何品牌资料")
+    if upload:
+        print("测试日志自动上传：开，平台构建编号", upload["build_id"])
     return workspace, source
 
 
@@ -274,6 +286,8 @@ def main():
     parser.add_argument("--report-title")
     parser.add_argument("--mem-report-title")
     parser.add_argument("--logo", type=Path)
+    parser.add_argument("--upload-config", type=Path,
+                        help="平台构建专用：测试日志自动上传配置（JSON 文件，含上传令牌）")
     parser.add_argument("--vendor", type=Path)
     parser.add_argument("--fixtures", type=Path)
     parser.add_argument("--backend", choices=("prepare", "local", "ssh"), default="prepare")

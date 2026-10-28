@@ -71,6 +71,36 @@ class CustomizeTests(unittest.TestCase):
         self.assertIn("-custom.", (target / "build/config.sh").read_text())
         self.assertEqual(json.loads((target / "build/custom-build.json").read_text())["upstream_commit"], self.original)
 
+    def test_platform_upload_config_committed_privately(self):
+        token = "cd" * 32
+        build_id = "0f3c2a51-7d43-4b1e-9c2a-5b8e1d0c4a77"
+        config = self.base / "upload.json"
+        config.write_text(json.dumps({"schema": 1, "url": "https://klburn.example.com",
+                                      "token": token, "build_id": build_id}))
+        result = self.command("--upload-config", str(config))
+        target = self.assert_success(result)
+        # Token travels by file only: never echoed by the builder.
+        self.assertNotIn(token, result.stdout + result.stderr)
+        self.assertEqual(json.loads((target / "build/platform-upload.json").read_text())["token"], token)
+        self.assertIn("build/platform-upload.json", self.git("ls-files", "build", cwd=target).splitlines())
+        provenance = json.loads((target / "build/custom-build.json").read_text())
+        self.assertIs(provenance["log_upload"], True)
+        self.assertEqual(provenance["platform_build_id"], build_id)
+        self.assertNotIn(token, json.dumps(provenance))
+        # The original source never receives the token.
+        self.assertFalse((self.source / "build/platform-upload.json").exists())
+
+    def test_no_upload_config_by_default(self):
+        target = self.assert_success(self.command())
+        self.assertFalse((target / "build/platform-upload.json").exists())
+        self.assertIs(json.loads((target / "build/custom-build.json").read_text())["log_upload"], False)
+
+    def test_invalid_upload_config_refused(self):
+        config = self.base / "upload.json"
+        config.write_text(json.dumps({"schema": 1, "url": "http://klburn.example.com",
+                                      "token": "cd" * 32, "build_id": "0f3c2a51-7d43-4b1e-9c2a-5b8e1d0c4a77"}))
+        self.assertNotEqual(self.command("--upload-config", str(config)).returncode, 0)
+
     def test_tag_without_backend_global_identity(self):
         isolated_home = self.base / "isolated-home"
         isolated_home.mkdir()

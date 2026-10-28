@@ -1639,6 +1639,8 @@ def build_internal_html(d):
     sysinfo = OrderedDict(d.system())
     sysinfo["KLBurn 版本"] = meta.get("klburn_version")
     sysinfo["源码 commit"] = meta.get("git_commit")
+    if meta.get("platform_build_id"):
+        sysinfo["平台构建编号"] = meta.get("platform_build_id") + "（KLBurn 平台私有构建，本轮日志收尾时自动上传）"
     sysinfo["介质构建日期"] = meta.get("build_date")
     sysinfo["基础系统"] = meta.get("base_os")
     sysinfo["运行内核"] = meta.get("kernel")

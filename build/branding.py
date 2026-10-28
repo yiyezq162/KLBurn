@@ -40,6 +40,25 @@ def load_brand(path):
     return data
 
 
+def load_upload(path):
+    """Platform builds only: where the stick sends this run's logs.
+
+    The portal's build agent writes this file into its private workspace; the
+    public source never has one, so public ISOs never upload anything."""
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if (not isinstance(data, dict) or set(data) != {"schema", "url", "token", "build_id"}
+            or type(data["schema"]) is not int or data["schema"] != 1
+            or not all(isinstance(data[k], str) for k in ("url", "token", "build_id"))):
+        raise ValueError("平台上传配置字段或版本无效")
+    if not re.fullmatch(r"https://[A-Za-z0-9.-]{1,253}(:[0-9]{1,5})?", data["url"]):
+        raise ValueError("平台地址只能是 https://域名，不带路径、参数或账号")
+    if not re.fullmatch(r"[0-9a-f]{64}", data["token"]):
+        raise ValueError("平台上传令牌格式无效")
+    if not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", data["build_id"]):
+        raise ValueError("平台构建编号格式无效")
+    return data
+
+
 def constants(data, edition):
     """All strings remain data, including quotes, $, backticks and HTML."""
     canonical = json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -68,7 +87,13 @@ def main():
         # Overrides would not be committed or hashed: fail visibly instead.
         if any(k in os.environ for k in ("KLBURN_COMPANY_NAME", "KLBURN_PRODUCT_NAME", "KLBURN_REPORT_TITLE", "KLBURN_LOGO_FILE")):
             raise ValueError("请在独立工作区修改并提交 branding.json；不再接受未追溯的品牌环境变量")
-        for key, value in constants(data, args.edition).items():
+        values = constants(data, args.edition)
+        upload = args.config.with_name("platform-upload.json")
+        if upload.is_symlink():
+            raise ValueError("平台上传配置不能是链接")
+        # The token itself never becomes a shell constant; only the build id does.
+        values["PLATFORM_BUILD_ID"] = load_upload(upload)["build_id"] if upload.exists() else ""
+        for key, value in values.items():
             print(key + "=" + shlex.quote(value))
     except (ValueError, OSError) as exc:
         parser.exit(2, "品牌配置无效：" + str(exc) + "\n")

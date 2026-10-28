@@ -24,7 +24,7 @@ out\20260810_202916_2x-INTEL-XEON-GOLD-6530_512GB_Full\
 ├── 20260810_202916_..._Full.html   ✅ 交付报告（和目录同名）
 ├── 20260810_202916_..._Full.pdf    ✅ 同一份内容的 PDF
 │
-├── meta.json                          这一轮的参数：版本、范围、档位、阈值、时间预算
+├── meta.json                          这一轮的参数：版本、范围、档位、阈值、时间预算；平台私有构建另有 platform_build_id
 ├── results.jsonl                      每条判定一行 —— **整机结论就是从这里算的**
 ├── metrics.jsonl                      零散实测数值
 ├── klburn.log                         全程运行日志

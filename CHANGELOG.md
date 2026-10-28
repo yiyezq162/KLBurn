@@ -23,7 +23,28 @@ git tag -l --sort=version:refname
 `v1.9.3` `v1.9.4` `v1.9.5` `v1.9.6` `v1.9.7` `v1.9.8` `v1.9.9` `v1.10.0`
 `v1.10.1` `v1.10.2` `v1.10.3` `v1.10.4` `v1.10.5` `v1.10.6` `v1.10.7`。
 
-另有候选 tag：`v1.11.2` `v1.11.3` `v1.11.5` `v1.11.6` `v1.11.7` `v1.11.8` `v1.11.11` `v1.11.12` `v1.11.13`；候选 tag 不等于 GitHub Release 或公开发布。
+另有候选 tag：`v1.11.2` `v1.11.3` `v1.11.5` `v1.11.6` `v1.11.7` `v1.11.8` `v1.11.11` `v1.11.12` `v1.11.13` `v1.11.14`；候选 tag 不等于 GitHub Release 或公开发布。
+
+## v1.11.14（候选版本）
+
+平台私有构建可以把每一轮测试日志自动传回平台，不用再手动整理 out 目录上传：
+
+- 在 KLBurn 平台上构建时勾选「测试日志自动上传」，构建机经新参数
+  `klburn-builder.py --upload-config` 把平台地址、这次构建专用的上传令牌和构建编号
+  提交进私有工作区，盘内装为 `/opt/klburn/platform-upload.json`（0600）。公开源码和
+  GitHub 发布的盘没有这个文件，行为与以前完全一样，不发任何网络请求。
+- 报告和校验清单落到 U 盘之后，逐口 DHCP，把本轮这一个目录打成 tar.gz 分块上传
+  （平台 `/api/ingest/uploads`），总时限 300 秒；不补传以前的轮次。收尾屏多一行
+  `Upload : uploaded to the KLBurn platform` 或 `NOT uploaded (原因)`；传不上不影响
+  结论，也不写进 `results.jsonl`。DHCP 日志写 `/tmp`，不进本轮目录。
+- 平台构建编号（`PLATFORM_BUILD_ID`）进 `klburn.conf`、`meta.json`、开机信息屏和内部
+  工程报告「平台构建编号」一行；交付报告不出现（源码与构建细节按报告红线不进正文，
+  定制版本号本身已带 `-custom.` 标记）。令牌不进任何常量、日志和报告。
+- 两版盘显式安装 `ca-certificates`，构建时核对根证书在位。
+- 新增 `test-platform-upload` 套件（本地假门户 + 真上传脚本 + 真 bash 包装），
+  品牌/定制套件补上传配置的边界；新增 `upload-without-config`、
+  `upload-dhcp-into-run-dir`、`upload-retry-revoked`、`upload-token-in-constants`
+  四条变异。
 
 ## v1.11.13（候选版本）
 

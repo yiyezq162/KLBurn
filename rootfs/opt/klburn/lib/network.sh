@@ -936,3 +936,72 @@ net_test() {
       "raw/nic-test.txt"
   fi
 }
+
+# ---------------------------------------------------------------- 平台私有构建：本轮日志传回平台
+#
+# 只有在 KLBurn 平台（门户）上构建的盘里才有 platform-upload.json（地址 + 这次
+# 构建专用的上传令牌）。公开版的盘没有这个文件，下面第一行就返回，一个包都不发。
+#
+# 规矩：
+#   * 排在报告、校验清单都落到 U 盘之后。U 盘才是存档，上传只是顺手送一份。
+#   * 只传本轮这一个目录，不补传以前的。
+#   * 传不上（没接网线、出不了公网、时间不对证书过不去、令牌被停用）只在屏幕上
+#     说一句，不影响整机结论，也不写进 results.jsonl —— 那不是被测机器的问题。
+#   * DHCP 日志写 /tmp，不写进本轮目录：校验清单已经算完了。
+#   * 和连通性测试同一个道理，一次只拉一个口，传完就把地址释放掉。
+: "${PLATFORM_UPLOAD_CONF:=${KLB_ROOT:-/opt/klburn}/platform-upload.json}"
+: "${PLATFORM_UPLOAD_SECS:=300}"
+: "${PLATFORM_UPLOAD_LOG:=/tmp/klburn-upload.log}"
+PLATFORM_UPLOAD_STATE="off"   # off / done / failed，收尾那一屏读它
+PLATFORM_UPLOAD_MSG=""
+
+# platform_upload_run <本轮目录> -> 0 传上了或这张盘没开上传 / 1 没传上
+platform_upload_run() {
+  local dir="$1" ifn out rc=1 left
+  local deadline=$(( SECONDS + PLATFORM_UPLOAD_SECS ))
+  PLATFORM_UPLOAD_STATE="off"
+  PLATFORM_UPLOAD_MSG=""
+  [[ -f "$PLATFORM_UPLOAD_CONF" ]] || return 0
+  PLATFORM_UPLOAD_STATE="failed"
+  PLATFORM_UPLOAD_MSG="no network link"
+  have python3 || { PLATFORM_UPLOAD_MSG="no python3 on this media"; return 1; }
+
+  info "Uploading this run's logs to the KLBurn platform (best-effort) ..."
+  net_link_up_all
+  while read -r ifn; do
+    [[ -n "$ifn" ]] || continue
+    left=$(( deadline - SECONDS ))
+    (( left > 5 )) || { PLATFORM_UPLOAD_MSG="timed out"; break; }
+    net_iface_has_carrier "$ifn" || continue
+    if ! RAW_DIR=/tmp net_dhcp "$ifn"; then
+      net_release "$ifn"
+      PLATFORM_UPLOAD_MSG="no DHCP address"
+      continue
+    fi
+    printf '=== %s via %s ===\n' "$(date '+%F %T')" "$ifn" >> "$PLATFORM_UPLOAD_LOG" 2>/dev/null
+    out="$(python3 -I "${KLB_ROOT:-/opt/klburn}/lib/platform_upload.py" \
+             --config "$PLATFORM_UPLOAD_CONF" --run-dir "$dir" \
+             --version "${KLBURN_VERSION:-}" --seconds "$left" 2>>"$PLATFORM_UPLOAD_LOG")"
+    rc=$?
+    net_release "$ifn"
+    PLATFORM_UPLOAD_MSG="$(printf '%s' "$out" | tail -1 | tr -cd '[:print:]' | cut -c1-80)"
+    if (( rc == 0 )); then
+      PLATFORM_UPLOAD_STATE="done"
+      ok "Logs uploaded to the platform via $ifn (${PLATFORM_UPLOAD_MSG})"
+      return 0
+    fi
+    dbg "platform upload via $ifn failed: $PLATFORM_UPLOAD_MSG"
+  done < <(net_phys_ifaces)
+
+  warn "Logs NOT uploaded to the platform: ${PLATFORM_UPLOAD_MSG}. The USB copy is complete."
+  return 1
+}
+
+# 收尾那一屏的一行。没开上传的盘什么都不印。
+platform_upload_line() {
+  case "$PLATFORM_UPLOAD_STATE" in
+    done)   printf '  Upload      : %suploaded to the KLBurn platform%s\n' "$C_GRN" "$C_RST" ;;
+    failed) printf '  Upload      : %sNOT uploaded (%s) - the USB copy is complete%s\n' \
+              "$C_YEL" "$PLATFORM_UPLOAD_MSG" "$C_RST" ;;
+  esac
+}

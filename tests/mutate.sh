@@ -115,6 +115,10 @@ MUTATIONS=(
 "pcie-ignore-upstream${S}PCIe 链路只比卡自己的额定值（Gen4 卡在 Gen3 平台、x16 卡在 x8 槽都报「建议重新插拔」）${S}test-hw-checks${S}$RT/lib/collect.sh${S}mut_pcie_ignore_upstream"
 "dmesg-corrected-pcie-fail${S}可纠正 PCIe 错误在内核日志复查里照判 FAIL（和 PCIe 错误计数复查的 WARN 自相矛盾，海光 3350 两台被写成 CPU MCE）${S}test-hw-checks${S}$RT/lib/verify.sh${S}mut_dmesg_corrected_pcie_fail"
 "nic-selftest-waits${S}网卡自检卡在内核里时一直等（现场两台停在这一步被重启，整轮没有报告）${S}test-hw-checks${S}$RT/lib/network.sh${S}mut_nic_selftest_waits"
+"upload-without-config${S}没有平台上传配置的公开版盘也去联网上传${S}test-platform-upload${S}$RT/lib/network.sh${S}mut_upload_without_config"
+"upload-dhcp-into-run-dir${S}上传时的 DHCP 日志写进已经算完校验清单的本轮目录${S}test-platform-upload${S}$RT/lib/network.sh${S}mut_upload_dhcp_into_run_dir"
+"upload-retry-revoked${S}令牌被平台停用后仍反复重试，现场白等${S}test-platform-upload${S}$RT/lib/platform_upload.py${S}mut_upload_retry_revoked"
+"upload-token-in-constants${S}上传令牌进了 shell 常量（会落进 klburn.conf 和构建日志）${S}test-branding${S}build/branding.py${S}mut_upload_token_in_constants"
 "serial-fieldname${S}字段名当成序列号（报告抬头印「Chassis Serial Number」，目录也叫这个）${S}test-hw-checks${S}$RT/lib/core.sh${S}mut_serial_fieldname"
 "serial-sequential${S}整机序列号不认 123456789 这类顺数串（几台不同机器按它并成一台）${S}test-hw-checks${S}$RT/lib/core.sh${S}mut_serial_sequential"
 "serial-sequential-py${S}报告抬头不认 123456789 这类顺数串（shell 退了主板，Python 照印顺数串）${S}test-hw-checks${S}$RT/report/generate_report.py${S}mut_serial_sequential_py"
@@ -970,6 +974,29 @@ mut_nic_selftest_waits() {
   replace_line "$RT/lib/network.sh" \
     '  while kill -0 "$pid" 2>/dev/null && (( i < secs )); do' \
     '  while kill -0 "$pid" 2>/dev/null; do'
+}
+
+mut_upload_without_config() {
+  delete_line "$RT/lib/network.sh" \
+    '  [[ -f "$PLATFORM_UPLOAD_CONF" ]] || return 0'
+}
+
+mut_upload_dhcp_into_run_dir() {
+  replace_line "$RT/lib/network.sh" \
+    '    if ! RAW_DIR=/tmp net_dhcp "$ifn"; then' \
+    '    if ! net_dhcp "$ifn"; then'
+}
+
+mut_upload_retry_revoked() {
+  replace_line "$RT/lib/platform_upload.py" \
+    '                if err.code in (401, 403):' \
+    '                if err.code in (418,):'
+}
+
+mut_upload_token_in_constants() {
+  replace_line build/branding.py \
+    '        values["PLATFORM_BUILD_ID"] = load_upload(upload)["build_id"] if upload.exists() else ""' \
+    '        values["PLATFORM_BUILD_ID"] = (lambda u: u["build_id"] + " " + u["token"])(load_upload(upload)) if upload.exists() else ""'
 }
 
 mut_serial_fieldname() {

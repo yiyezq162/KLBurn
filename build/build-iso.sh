@@ -407,6 +407,14 @@ printf '\n%s\n' "$BRAND_CONSTANTS" >> "$STAGE/config.sh"
 rsync -a --chmod=D755 --exclude='__pycache__' --exclude='*.pyc' \
       "$PROJ_DIR/rootfs/" "$STAGE/overlay/"
 install -m 0644 "$SCRIPT_DIR/branding.json" "$STAGE/overlay/opt/klburn/branding.json"
+# 平台私有构建才有这份（门户构建机写进独立工作区并提交）：本轮日志传回平台
+# 用的地址和令牌。公开源码里没有它，公开版的盘就一个字节都不会往外传。
+# 令牌只放这个 0600 文件，不进 config.sh / klburn.conf，也不进任何报告；
+# branding.py 已经校验过格式（PLATFORM_BUILD_ID 就是从它取的）。
+if [[ -n "${PLATFORM_BUILD_ID:-}" ]]; then
+  install -m 0600 "$SCRIPT_DIR/platform-upload.json" "$STAGE/overlay/opt/klburn/platform-upload.json"
+  log "平台私有构建 $PLATFORM_BUILD_ID：测试日志自动上传已开启"
+fi
 mkdir -p "$STAGE/overlay/usr/share/doc/klburn"
 install -m 0644 "$PROJ_DIR/LICENSE" "$STAGE/overlay/usr/share/doc/klburn/LICENSE"
 install -m 0644 "$PROJ_DIR/docs/third-party.md" "$STAGE/overlay/usr/share/doc/klburn/THIRD-PARTY.md"

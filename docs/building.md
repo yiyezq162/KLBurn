@@ -197,6 +197,20 @@ KLBURN_MEM_BURN_SECONDS=600 sudo -E ./build/build-iso.sh --edition mem
 双版验收。原先 `KLBURN_COMPANY_NAME` 等未进入 commit 的环境变量覆盖被明确拒绝，
 避免品牌配置与盘内追溯不一致。不要对整棵源码粗暴替换字符串。
 
+### 平台私有构建：测试日志自动上传（1.11.14 起）
+
+在 KLBurn 平台（门户）上构建时可勾选「测试日志自动上传」。门户为这次构建生成
+一个专用上传令牌，构建机经 `klburn-builder.py --upload-config <JSON 文件>` 把
+地址、令牌、构建编号写进独立工作区的 `build/platform-upload.json` 并提交；
+`build-iso.sh` 把它装成盘内 `/opt/klburn/platform-upload.json`（0600）。
+令牌不进 `config.sh`、`klburn.conf` 和任何报告，只有构建编号进
+`PLATFORM_BUILD_ID`。公开源码和 GitHub 发布的盘没有这个文件，不发任何网络请求。
+
+盘上的行为：报告和校验清单落到 U 盘之后，逐口 DHCP，把**本轮这一个目录**
+打成 tar.gz 分块传到门户（`/api/ingest/uploads`），不补传以前的轮次。传不上
+只在收尾屏写一行原因，不影响结论、不写进 `results.jsonl`。令牌只能往构建者
+自己的日志空间里传，看不到也删不了任何东西；在门户构建卡片上可随时停用。
+
 ---
 
 ## 六、发布顺序（这个顺序是钉死的）

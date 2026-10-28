@@ -89,6 +89,54 @@ class BrandingTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.load(self.data)
 
+    def upload_data(self, **changes):
+        data = {"schema": 1, "url": "https://klburn.example.com", "token": "ab" * 32,
+                "build_id": "0f3c2a51-7d43-4b1e-9c2a-5b8e1d0c4a77"}
+        data.update(changes)
+        return data
+
+    def test_upload_config_boundaries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "platform-upload.json"
+            path.write_text(json.dumps(self.upload_data()), encoding="utf-8")
+            self.assertEqual(branding.load_upload(path)["build_id"], self.upload_data()["build_id"])
+            for bad in (self.upload_data(url="http://klburn.example.com"),
+                        self.upload_data(url="https://klburn.example.com/api"),
+                        self.upload_data(url="https://u:p@klburn.example.com"),
+                        self.upload_data(url="https://klburn.example.com?x=1"),
+                        self.upload_data(token="AB" * 32),
+                        self.upload_data(token="ab" * 31),
+                        self.upload_data(build_id="../../etc"),
+                        self.upload_data(schema=2),
+                        dict(self.upload_data(), extra="x")):
+                with self.subTest(bad=bad):
+                    path.write_text(json.dumps(bad), encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        branding.load_upload(path)
+
+    def constants_cli(self, upload):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "branding.json"
+            config.write_text(json.dumps(self.data), encoding="utf-8")
+            if upload is not None:
+                (Path(tmp) / "platform-upload.json").write_text(json.dumps(upload), encoding="utf-8")
+            return subprocess.run([sys.executable, str(ROOT / "build/branding.py"), "--config", str(config),
+                                   "--edition", "full"], capture_output=True, text=True)
+
+    def test_public_build_has_no_platform_id(self):
+        result = self.constants_cli(None)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("PLATFORM_BUILD_ID=''", result.stdout.splitlines())
+
+    def test_platform_build_id_without_token(self):
+        upload = self.upload_data()
+        result = self.constants_cli(upload)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("PLATFORM_BUILD_ID=" + upload["build_id"], result.stdout.splitlines())
+        # The token lives only in the 0600 file inside the ISO, never in shell constants.
+        self.assertNotIn(upload["token"], result.stdout)
+        self.assertNotEqual(self.constants_cli(self.upload_data(token="x")).returncode, 0)
+
     def test_digest_covers_identity(self):
         before = branding.constants(self.data, "full")["BRAND_SHA256"]
         self.data["display_name"] = "示例 实验室"

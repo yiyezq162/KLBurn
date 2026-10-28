@@ -1922,6 +1922,17 @@ check_fans() {
     逐卡最高实测值，数值和文案必须同步；fio 报告的 `MB/s` 是十进制单位，优先用
     `bw_bytes / 1,000,000`，旧数据只有 `bw` 时按 KiB/s × 1024 后再换算。
 
+### 平台私有构建（1.11.14）
+
+81. **只有平台构建的盘会联网上传，而且只传本轮、只在落盘之后。**
+    `platform-upload.json` 只由门户构建机写进私有工作区；公开源码和 GitHub 发布的盘
+    没有它，`platform_upload_run` 第一行就返回，不拉网口、不发请求。上传排在报告和
+    `SHA256SUMS` 都落到 U 盘之后，U 盘才是存档；传不上只在收尾屏写一行原因，
+    不进 `results.jsonl`、不影响整机结论（现场没网、令牌被停用都不是被测机器的问题）。
+    令牌只放盘内 0600 文件，不进 `config.sh`/`klburn.conf`/任何报告；平台拒收
+    （401/403）立即放弃不重试。`upload-without-config`、`upload-dhcp-into-run-dir`、
+    `upload-retry-revoked`、`upload-token-in-constants` 四条变异钉着。
+
 ---
 
 ## 十二、测试地图
@@ -1944,6 +1955,7 @@ check_fans() {
 | `test-concurrent-burn.sh` | CPU/内存/GPU 是真并发不是排队、并发期间只能有一个采样器、cleanup 要连孙进程一起收 | `factory-test.sh`、`lib/ui.sh`、`lib/gpu.sh`、`lib/stress.sh` |
 | `test-batch-tools.sh` | 仓库侧工具：**批次汇总的整机结论必须和盘里同一个口径**（一条判定都没有 != 通过）、对比工具只报差异不判合格也不碰性能数字、**GRUB 追加 memtest 菜单项之后第一条必须还是我们的测试项**（`set default=0` 指的就是它，插错位置 = 插上盘开机跑的是内存测试） | `tools/*.py`、`build/lib/patch-grub.py` |
 | `test-disk-exclusion.sh` | U 盘反查排除（Ventoy 同构设备链）。**需要 root** | `lib/storage.sh` |
+| `test-platform-upload.py` | 平台私有构建的本轮日志上传：本地假门户 + 真上传脚本 + 真 bash 包装。只传本轮目录、分块续传、令牌被拒立即放弃不重试、连不上有总时限、配置非法不联网；没有上传配置（公开版）时不拉网口、不发请求；DHCP 日志不进已算完清单的本轮目录 | `lib/platform_upload.py`、`lib/network.sh` |
 | `test-customize.py` | 独立定制提交与品牌输入、成对产物下载校验、失败日志保留；SSH 传输在 POSIX 接收端实际执行 Git 可执行文件，并确认执行位篡改会使源码变脏。网络边界模拟，不代表 Windows 或真实 SSH 后端运行 | `tools/customize/klburn-builder.py` |
 
 上面这些都在 `run-all.sh` 里。下面两条**不在**，要单独跑：

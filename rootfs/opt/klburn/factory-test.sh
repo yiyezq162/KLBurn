@@ -152,6 +152,8 @@ info "Serial      : $SERIAL"
 info "Machine     : $MACHINE_TAG"
 info "Scope       : $(scope_label "$KLB_SCOPE")"
 info "Report      : $REPORT_HTML"
+[[ -n "${PLATFORM_BUILD_ID:-}" ]] && \
+  info "Platform    : private build ${PLATFORM_BUILD_ID:0:8} - this run's logs are uploaded at the end"
 if [[ "${DATA_OK:-0}" != "1" ]]; then
   warn "Report will NOT survive power-off (no USB data partition)."
 fi
@@ -589,6 +591,7 @@ cat > "$RUN_DIR/meta.json" <<EOF
 {
   "klburn_version": "${KLBURN_VERSION:-}",
   "git_commit":     "${GIT_COMMIT:-unknown}",
+  "platform_build_id": "${PLATFORM_BUILD_ID:-}",
   "company_name":   "${COMPANY_NAME:-}",
   "report_title":   "${REPORT_TITLE:-服务器出厂老化测试报告}",
   "product_name":   "${PRODUCT_NAME:-KLBurn}",
@@ -730,6 +733,10 @@ write_checksums || warn "Checksum manifest failed (reports are unaffected)."
 
 sync
 
+# 平台私有构建：报告和清单都落到 U 盘之后，把本轮目录传回平台一份。
+# 公开版的盘里没有上传配置，这一行什么都不做（见 lib/network.sh）。
+platform_upload_run "$RUN_DIR" || true
+
 # ---------------------------------------------------------------- 总结
 # 整机结论只看有没有 FAIL。
 #
@@ -791,6 +798,7 @@ if [[ "${DATA_OK:-0}" == "1" ]]; then
 else
   printf '  Storage     : %s/tmp ONLY - COPY IT OUT BEFORE POWER OFF%s\n' "$C_RED$C_BLD" "$C_RST"
 fi
+platform_upload_line
 hr
 printf '\n'
 # 二十几行状态，黑白一片时要逐行读才找得到那条 FAIL。上色之后一眼就跳出来。

@@ -81,6 +81,8 @@ verify_tools() {
   for entry in "${required[@]}"; do
     command -v "$entry" >/dev/null 2>&1 || missing+=("$entry")
   done
+  # 平台私有构建把本轮日志走 HTTPS 传回平台，没有根证书就一次都连不上。
+  [[ -s /etc/ssl/certs/ca-certificates.crt ]] || missing+=(ca-certificates.crt)
   if [[ "${KLBURN_EDITION:-full}" == "full" ]]; then
     command -v fbterm >/dev/null 2>&1 || missing+=(fbterm)
     [[ -r /usr/share/fonts/truetype/wqy/wqy-microhei.ttc ]] || missing+=(wqy-microhei.ttc)
@@ -488,7 +490,7 @@ else
 fi
 
 # Shell quoting must survive later source of klburn.conf (including $ and quotes).
-for brand_key in COMPANY_NAME REPORT_TITLE PRODUCT_NAME BRAND_TAGLINE BRAND_CUSTOM BRAND_SHA256; do
+for brand_key in COMPANY_NAME REPORT_TITLE PRODUCT_NAME BRAND_TAGLINE BRAND_CUSTOM BRAND_SHA256 PLATFORM_BUILD_ID; do
   printf '%s=%q\n' "$brand_key" "${!brand_key}" >> /opt/klburn/klburn.conf
 done
 

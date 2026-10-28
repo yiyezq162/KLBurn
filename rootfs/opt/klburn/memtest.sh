@@ -43,7 +43,7 @@ source "$KLB_ROOT/lib/storage.sh"
 # collect_counters。整份 source 进来没有副作用（都是函数定义），
 # 但**下面一条 collect_all 都不会调** —— 那才是砍掉一堆采集的地方。
 source "$KLB_ROOT/lib/collect.sh"
-# network.sh：只为了 try_sync_clock_via_network。
+# network.sh：只为了 try_sync_clock_via_network，和平台私有构建的本轮日志上传。
 source "$KLB_ROOT/lib/network.sh"
 # conformance.sh：只为了 dmi_dimm_field / check_dimm_uniform（内存条一致性）。
 source "$KLB_ROOT/lib/conformance.sh"
@@ -143,6 +143,8 @@ fi
 info "Serial   : $SERIAL"
 info "Folder   : ...$(ascii_clean "$MACHINE_TAG")   (Chinese prefix shown correctly on Windows)"
 info "Burn-in  : $(fmt_dur "$MEM_BURN_SECONDS") (fixed, set at build time)"
+[[ -n "${PLATFORM_BUILD_ID:-}" ]] && \
+  info "Platform : private build ${PLATFORM_BUILD_ID:0:8} - this run's logs are uploaded at the end"
 if [[ "${DATA_OK:-0}" != "1" ]]; then
   warn "Report will NOT survive power-off (no USB data partition)."
 fi
@@ -248,6 +250,7 @@ cat > "$RUN_DIR/meta.json" <<EOF
   "klburn_version": "${KLBURN_VERSION:-}",
   "klburn_edition": "mem",
   "git_commit":     "${GIT_COMMIT:-unknown}",
+  "platform_build_id": "${PLATFORM_BUILD_ID:-}",
   "company_name":   "${COMPANY_NAME:-}",
   "report_title":   "${REPORT_TITLE:-内存专用测试报告}",
   "product_name":   "${PRODUCT_NAME:-KLBurn-MEM}",
@@ -299,6 +302,9 @@ fi
 
 sync
 
+# 平台私有构建：报告落到 U 盘之后，把本轮目录传回平台一份（见 lib/network.sh）。
+platform_upload_run "$RUN_DIR" || true
+
 # ---------------------------------------------------------------- 总结
 #
 # 整机结论只看有没有 FAIL，而且**一条判定都没有不算通过** ——
@@ -333,6 +339,7 @@ if [[ "${DATA_OK:-0}" == "1" ]]; then
 else
   printf '  Storage     : %s/tmp ONLY - COPY IT OUT BEFORE POWER OFF%s\n' "$C_RED$C_BLD" "$C_RST"
 fi
+platform_upload_line
 hr
 printf '\n'
 printf '  Per-item results:\n'
