@@ -45,6 +45,16 @@ git tag -l --sort=version:refname
   品牌/定制套件补上传配置的边界；新增 `upload-without-config`、
   `upload-dhcp-into-run-dir`、`upload-retry-revoked`、`upload-token-in-constants`
   四条变异。
+- full/mem 从同一干净提交 `2ee0820` 在 bero 构建，annotated tag `v1.11.14`
+  指向该提交；盘内 `GIT_COMMIT` 两版均为 `2ee0820`，无 dirty 标记，
+  `PLATFORM_BUILD_ID` 为空、盘内没有 `platform-upload.json`。未推送、未发布 Release。
+  源码 2226/0，变异 157 抓住、0 逃逸、0 施加失败；full 固件/依赖 52/0、QEMU 冒烟
+  10/0、完整写盘 32/0；mem 固件/工具边界 55/0、冒烟 25/0。
+  full SHA256 `60b2b3d74fcf624624c54a8cf4702d0da752cb4a49c68b8e6a3e51d613fb0240`，
+  mem SHA256 `5c2287f8f5a996a8418e531bce9c14b56e5e067a20cc898e6904d27d1d8b617f`。
+  真机、UEFI、Secure Boot 为 NOT_RUN。上传链路只经本地假门户和本机起的真门户
+  （19.1 MiB 分块传完、坏令牌 rc=1）验证；平台构建机经 agent 打出带令牌的盘、
+  过 CDN 的整条链路尚未跑过，要等本版推到 GitHub 且平台部署 ingest 接口之后。
 
 ## v1.11.13（候选版本）
 
