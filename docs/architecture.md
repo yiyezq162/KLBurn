@@ -1459,6 +1459,15 @@ check_fans() {
     （BMC 的 PS1/PS2 Status 都是 Presence detected），判空槽位的判据仍然只有
     "额定功率**显式为 0** 且身份全是占位符"（见 §11-30）。
     `mutate.sh` 里 `psu-cap-raw` / `badindex-content` / `serial-na` 各钉一条。
+
+    1.11.12 补了真机见过的几种：`TBD by OEM`、`Not Applicable`、把字段名当值
+    填进来的（含 `serial number` 的，如 `Type2 - Board Serial Number`）——
+    四份名单（`_serial_is_bogus` / `junk()` / 两个报告生成器的 `BOGUS`）一起加。
+    **`123456789`、`0123456789ABCDEF` 这类顺数串只在整机/主板序列号那一级认**
+    （`_machine_serial_is_bogus` / `clean_machine_serial`），不进共用名单：
+    共用名单还管内存条序列号去重，一批假条子全写 `12345678` 是"序列号重复"
+    的铁证，滤成占位符就只剩"读不出来"。`serial-fieldname` /
+    `serial-sequential` / `serial-sequential-py` 各钉一条。
 40. **说得比测得多，就是替客户签一个我们没验过的字**（1.8.3）。
     Supermicro 那台的 BMC 只有离散量 `PS1 Status`、没有 `PSU1_Vin` 数值传感器，
     于是电源表的「交流输入」整列是破折号，判定文案却写着

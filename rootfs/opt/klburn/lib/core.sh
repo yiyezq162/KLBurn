@@ -853,23 +853,43 @@ _serial_is_bogus() {
     ""|"to be filled by o.e.m."|"not specified"|"default string"|"none" \
       |"unknown"|"n/a"|"na"|"o.e.m."|"empty"|"not present"|"0123456789" \
       |"no dimm"|"system manufacturer"|"system product name" \
-      |"system serial number"|"<bad index>"|"<out of spec>"|"-"|"--") return 0 ;;
+      |"system serial number"|"<bad index>"|"<out of spec>"|"-"|"--" \
+      |"tbd by oem"|"not applicable") return 0 ;;
   esac
   # "To be filled by O.E.M." 各家大小写和尾巴都不一样，前缀再兜一道
   # BIOS/FRU 常用全标点占位；两边相同不代表读到了有效序列号。
   [[ "$s" =~ ^[._[:space:]-]+$ ]] && return 0
+  # 字段名本身被当成值填进来：`Type2 - Board Serial Number`、`Chassis Serial Number`
+  [[ "$s" == *"serial number"* ]] && return 0
   [[ "$s" == "to be filled"* ]]
 }
+
+# 整机/主板序列号专用的第二道：`123456789`、`0123456789ABCDEF` 这类顺数串。
+# 真机上见过多台不同机器都写 `123456789`，报告目录和日志归档就按它把
+# 几台机器并成了一台。
+#
+# ⚠️ **不并进 _serial_is_bogus。**那份名单还管内存条序列号去重
+#    （memcheck.sh 的 mem_sn_valid_pairs）：一批假条子全写 `12345678`，
+#    在那边是"序列号重复 -> FAIL"的铁证，当成占位符滤掉就只剩"读不出来"。
+_serial_is_sequential() {
+  local s run="0123456789abcdefghijklmnopqrstuvwxyz"
+  s="$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')"
+  s="${s#"${s%%[![:space:]]*}"}"; s="${s%"${s##*[![:space:]]}"}"
+  (( ${#s} >= 6 )) || return 1
+  [[ "$run" == "$s"* || "${run:1}" == "$s"* ]]
+}
+
+_machine_serial_is_bogus() { _serial_is_bogus "${1:-}" || _serial_is_sequential "${1:-}"; }
 
 get_serial() {
   local s=""
   if have dmidecode; then
     s="$(dmidecode -s system-serial-number 2>/dev/null | grep -v '^#' | head -1)"
-    if _serial_is_bogus "$s"; then
+    if _machine_serial_is_bogus "$s"; then
       s="$(dmidecode -s baseboard-serial-number 2>/dev/null | grep -v '^#' | head -1)"
     fi
   fi
-  if _serial_is_bogus "$s"; then
+  if _machine_serial_is_bogus "$s"; then
     local mac
     mac="$(cat /sys/class/net/*/address 2>/dev/null | grep -v '00:00:00:00:00:00' | head -1 | tr -d ':')"
     s="UNKNOWN-${mac: -6}"

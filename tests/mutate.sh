@@ -111,6 +111,9 @@ MUTATIONS=(
 "badindex-content${S}dmidecode 的 <BAD INDEX> 当成厂商/型号内容（四格乱码印进客户报告）${S}test-report-render${S}$RT/report/generate_report.py${S}mut_badindex_content"
 "serial-na${S}整机序列号不认 N/A 这类占位符（报告抬头和报告目录都叫「NA」，而主板序列号是真的）${S}test-hw-checks${S}$RT/lib/core.sh${S}mut_serial_na"
 "serial-punctuation${S}全标点 BIOS/FRU 序列号又当成有效身份${S}test-hw-checks${S}$RT/lib/core.sh${S}mut_serial_punctuation"
+"serial-fieldname${S}字段名当成序列号（报告抬头印「Chassis Serial Number」，目录也叫这个）${S}test-hw-checks${S}$RT/lib/core.sh${S}mut_serial_fieldname"
+"serial-sequential${S}整机序列号不认 123456789 这类顺数串（几台不同机器按它并成一台）${S}test-hw-checks${S}$RT/lib/core.sh${S}mut_serial_sequential"
+"serial-sequential-py${S}报告抬头不认 123456789 这类顺数串（shell 退了主板，Python 照印顺数串）${S}test-hw-checks${S}$RT/report/generate_report.py${S}mut_serial_sequential_py"
 "mem-bmc-clock${S}内存盘无网络时又访问 BMC 校时${S}test-hw-checks${S}$RT/lib/network.sh${S}mut_mem_bmc_clock"
 "gpu-serial-zero${S}消费级显卡的 Serial Number: 0 当成序列号印出去（客户会拿这个 0 去对货）${S}test-report-render${S}$RT/report/generate_report.py${S}mut_gpu_serial_zero"
 "sample-state-persubshell${S}两次采样求差的「上一次读数」传不过子 shell（功耗/占用率/速率全变成「从压测开始到现在的平均值」）${S}test-hw-checks${S}$RT/lib/core.sh${S}mut_sample_state_per_subshell"
@@ -939,6 +942,24 @@ mut_serial_punctuation() {
   replace_line "$RT/lib/core.sh" \
     '  [[ "$s" =~ ^[._[:space:]-]+$ ]] && return 0' \
     '  : # 变异：全标点不再视作占位'
+}
+
+mut_serial_fieldname() {
+  replace_line "$RT/lib/core.sh" \
+    '  [[ "$s" == *"serial number"* ]] && return 0' \
+    '  : # 变异：字段名不再视作占位'
+}
+
+mut_serial_sequential() {
+  replace_line "$RT/lib/core.sh" \
+    '  [[ "$run" == "$s"* || "${run:1}" == "$s"* ]]' \
+    '  return 1 # 变异：顺数串不再视作占位'
+}
+
+mut_serial_sequential_py() {
+  replace_line "$RT/report/generate_report.py" \
+    '    if s and len(s) >= 6 and (_SEQ_RUN.startswith(s.lower())' \
+    '    if False and (_SEQ_RUN.startswith(s.lower())'
 }
 
 mut_mem_bmc_clock() {

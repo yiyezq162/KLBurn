@@ -85,6 +85,8 @@ BOGUS = {
     "<bad index>", "<out of spec>",
     # smartctl 对读不到的字段给的就是一个横杠
     "-", "--",
+    # 真机 out 目录里见过的：TBD by OEM 经 get_serial 的 tr -cd 会变成 TBDbyOEM
+    "tbd by oem", "not applicable",
 }
 
 
@@ -105,7 +107,21 @@ def clean(v):
         return None
     s = str(v).strip()
     if (not s or s.lower() in BOGUS or s.lower().startswith(_BOGUS_PREFIX)
-            or re.fullmatch(r"[._\s-]+", s)):
+            or re.fullmatch(r"[._\s-]+", s) or "serial number" in s.lower()):
+        return None
+    return s
+
+
+# 整机/主板序列号专用：`123456789`、`0123456789ABCDEF` 这类顺数串。
+# 和 lib/core.sh 的 _serial_is_sequential 一致，同样**不并进 clean()** ——
+# 内存条序列号一批全写 `12345678` 是"序列号重复"的证据，表格里得照原样印出来。
+_SEQ_RUN = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+
+def clean_machine_serial(v):
+    s = clean(v)
+    if s and len(s) >= 6 and (_SEQ_RUN.startswith(s.lower())
+                              or _SEQ_RUN[1:].startswith(s.lower())):
         return None
     return s
 
@@ -558,10 +574,10 @@ class Data(object):
         return OrderedDict([
             ("整机厂商", clean(sysinfo.get("Manufacturer"))),
             ("整机型号", clean(sysinfo.get("Product Name"))),
-            ("整机序列号", clean(sysinfo.get("Serial Number")) or self.meta.get("serial")),
+            ("整机序列号", clean_machine_serial(sysinfo.get("Serial Number")) or self.meta.get("serial")),
             ("主板厂商", clean(board.get("Manufacturer"))),
             ("主板型号", clean(board.get("Product Name"))),
-            ("主板序列号", clean(board.get("Serial Number"))),
+            ("主板序列号", clean_machine_serial(board.get("Serial Number"))),
             ("机箱类型", clean(chassis.get("Type"))),
             ("BIOS 厂商", clean(bios.get("Vendor"))),
             ("BIOS 版本", clean(bios.get("Version"))),

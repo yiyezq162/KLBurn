@@ -1150,7 +1150,7 @@ fru_serial() {
              sub(/^[^:]*:[[:space:]]*/, ""); print; exit
            }' "$f" 2>/dev/null)"
     v="${v#"${v%%[![:space:]]*}"}"; v="${v%"${v##*[![:space:]]}"}"
-    if [[ -n "$v" ]] && ! _serial_is_bogus "$v"; then printf '%s' "$v"; return 0; fi
+    if [[ -n "$v" ]] && ! _machine_serial_is_bogus "$v"; then printf '%s' "$v"; return 0; fi
   done
   return 0
 }
@@ -1163,7 +1163,7 @@ check_sn_consistency() {
   local bmc_sn; bmc_sn="$(fru_serial "$RAW_DIR/ipmi-fru.txt")"
 
   local dmi_ok=1 bmc_ok=1
-  _serial_is_bogus "$dmi_sn" && dmi_ok=0
+  _machine_serial_is_bogus "$dmi_sn" && dmi_ok=0
   [[ -z "$bmc_sn" ]] && bmc_ok=0
 
   if (( dmi_ok == 0 && bmc_ok == 0 )); then

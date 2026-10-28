@@ -89,6 +89,7 @@ BOGUS = {
     "unknown", "n/a", "na", "no dimm", "not present", "empty", "o.e.m.",
     "system manufacturer", "system product name", "system serial number",
     "0123456789", "<bad index>", "<out of spec>", "-", "--",
+    "tbd by oem", "not applicable",
 }
 _BOGUS_PREFIX = "to be filled"
 
@@ -98,7 +99,7 @@ def clean(v):
         return None
     s = str(v).strip()
     if (not s or s.lower() in BOGUS or s.lower().startswith(_BOGUS_PREFIX)
-            or re.fullmatch(r"[._\s-]+", s)):
+            or re.fullmatch(r"[._\s-]+", s) or "serial number" in s.lower()):
         return None
     return s
 

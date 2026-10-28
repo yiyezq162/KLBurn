@@ -25,6 +25,20 @@ git tag -l --sort=version:refname
 
 另有候选 tag：`v1.11.2` `v1.11.3` `v1.11.5` `v1.11.6` `v1.11.7` `v1.11.8` `v1.11.11`；候选 tag 不等于 GitHub Release 或公开发布。
 
+## v1.11.12（候选版本）
+
+- 整机序列号再认几种 BIOS 占位写法，不再拿它们当报告抬头的整机序列号和
+  报告目录名，按原有顺序退到主板序列号、再退到网卡 MAC：`TBD by OEM`
+  （原来经文件名安全化变成 `TBDbyOEM`）、`Not Applicable`、含 `serial number`
+  的字段名（`Type2 - Board Serial Number`、`Chassis Serial Number`），以及
+  `123456789`、`0123456789ABCDEF` 这类顺数串（多台不同机器写同一个，归档时
+  被并成一台）。均来自真机 out 目录。
+- 前三种同时进 `_serial_is_bogus`、电源身份 `junk()` 和两个报告生成器的 `BOGUS`，
+  客户报告里对应格子显示 `—`。顺数串只在整机/主板序列号这一级认，不进共用
+  名单：内存条一批全写 `12345678` 仍判「序列号重复」。BIOS/BMC 序列号一致性
+  核对同样按整机这一级判占位符。
+- 新增 `serial-fieldname`、`serial-sequential`、`serial-sequential-py` 三条变异。
+
 ## v1.11.11（公开预发布候选）
 
 - 两道中文确认单独重新打开标准输入，隔离 FbTerm 对输入描述符设置的

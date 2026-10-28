@@ -368,11 +368,15 @@ SKIP  GPU          未安装独立显卡
 | `<OUT OF SPEC>` | dmidecode：枚举值不在 SMBIOS 规范里 | `—` |
 | `65535 W` | SMBIOS 的 16 位整数填了 `0xFFFF`，即"没填" | `—` |
 | `Serial Number: N/A` | BIOS 没填整机序列号 | 退到主板序列号 |
+| `TBD by OEM` / `Not Applicable` / `Chassis Serial Number` | BIOS 没填，或把字段名当值填了进来 | `—`；整机序列号退到主板序列号 |
+| 整机/主板 `123456789`、`0123456789ABCDEF` | 顺数串，多台不同机器写的是同一个 | 整机序列号退到主板，再退到网卡 MAC |
 | 显卡 `Serial Number: 0` | 消费级卡本来就没烧序列号 | `—` |
 
 > **占位符名单在 shell（`junk()` / `_serial_is_bogus()`）和
 > Python（`BOGUS`）里各有一份，必须一致。**海光那台的 `N/A` 就是只有 Python
 > 认，于是报告抬头「整机序列号 NA」，而主板序列号是真的、就在同一份 DMI 里。
+> 顺数串只算整机/主板序列号的占位符：内存条序列号一批全是 `12345678`
+> 要照原样印出来，那是判「序列号重复」的证据。
 
 两条配套的：
 

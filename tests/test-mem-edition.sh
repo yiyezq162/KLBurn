@@ -166,6 +166,24 @@ check "认出重复的那一组（3 条撞在一起）" "DEADBEEF 3 DIMM_A1,DIMM
 check "没重复的那条不进重复名单" "0" \
       "$(mem_sn_dups "$TMP/mem-fake.txt" | grep -c '12345678' || true)"
 
+# 顺数串是整机序列号那一级的占位符，在内存条上不是：一批假条子全写 12345678
+# 正是要判重复的那种（1.11.12 起整机序列号认顺数串，这条钉住没跟着漏过去）
+cat > "$TMP/mem-seq.txt" <<'EOF'
+Handle 0x1, DMI type 17, 92 bytes
+Memory Device
+	Size: 32 GB
+	Locator: DIMM_A1
+	Serial Number: 12345678
+
+Handle 0x2, DMI type 17, 92 bytes
+Memory Device
+	Size: 32 GB
+	Locator: DIMM_A2
+	Serial Number: 12345678
+EOF
+check "两条都写 12345678 照样判重复" "12345678 2 DIMM_A1,DIMM_A2" \
+      "$(mem_sn_dups "$TMP/mem-seq.txt")"
+
 # 空槽不参与比对（多个空槽的占位符都是 NO DIMM，会假重复）
 cat > "$TMP/mem-empty-slots.txt" <<'EOF'
 Handle 0x1, DMI type 17, 92 bytes
@@ -806,7 +824,7 @@ print('yes' if sys.argv[2].lower() in [v.lower() for v in vals] else 'no')
 " "$GEN" "$1"; }
 
 for v in "N/A" "NA" "Not Specified" "To be filled by O.E.M." "None" "Unknown" \
-         "NO DIMM" "<BAD INDEX>" "<OUT OF SPEC>"; do
+         "NO DIMM" "<BAD INDEX>" "<OUT OF SPEC>" "TBD by OEM" "Not Applicable"; do
   check "shell 认得占位符 [$v]" "0" "$(_serial_is_bogus "$v"; echo $?)"
   # "To be filled by O.E.M." 在 Python 那边靠前缀兜，不在集合里，单独判
   if [[ "$v" != "To be filled by O.E.M." ]]; then

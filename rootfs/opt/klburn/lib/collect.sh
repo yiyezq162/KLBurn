@@ -877,13 +877,14 @@ dmi_psu_list() {
       split("to be filled by o.e.m.|not specified|default string|none|unknown" \
             "|n/a|na|no dimm|not present|empty|o.e.m.|system manufacturer" \
             "|system product name|system serial number|0123456789" \
-            "|<bad index>|<out of spec>|-|--", _b, "|")
+            "|<bad index>|<out of spec>|-|--|tbd by oem|not applicable", _b, "|")
       for (_i in _b) BOGUS[_b[_i]] = 1
     }
     function junk(s) {
       s = tolower(s); gsub(/^[ \t]+|[ \t]+$/, "", s)
       # 结尾的点、大小写、后缀各家都不一样，前缀再兜一道
       if (s == "" || s ~ /^to be filled/ || s ~ /^[._[:space:]-]+$/) return 1
+      if (index(s, "serial number")) return 1
       return (s in BOGUS)
     }
     /System Power Supply/ {

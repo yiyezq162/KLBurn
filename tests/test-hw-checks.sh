@@ -629,6 +629,48 @@ for v in "24003702CHK04234" "21204-00012" "100NA460736" "9800202107245263"; do
     || ok "真序列号不许被当成占位符：[$v]"
 done
 
+# 真机 out 目录里见过的几种（1.11.12）：`TBD by OEM` 原来不认，经 tr -cd 之后
+# 报告抬头和目录都叫 TBDbyOEM；`123456789` 好几台不同机器都这么写，按它归档
+# 就把几台并成了一台。顺数串只在整机/主板序列号这一级认（_machine_serial_is_bogus），
+# 不进共用名单 —— 共用名单还管内存条序列号去重，见下面那条反面断言。
+for v in "TBD by OEM" "Not Applicable" "Type2 - Board Serial Number" \
+         "Chassis Serial Number" "123456789" "0123456789ABCDEF" "123456"; do
+  _machine_serial_is_bogus "$v" \
+    && ok "整机序列号占位符要认出来：[$v]" \
+    || bad "整机序列号占位符要认出来：[$v]" "bogus" "当成了真序列号"
+done
+for v in "24003702CHK04234" "9800202107245263" "12345" "1234567890XYZ" "ABCDEF0123"; do
+  _machine_serial_is_bogus "$v" \
+    && bad "真序列号不许被当成整机占位符：[$v]" "真序列号" "bogus" \
+    || ok "真序列号不许被当成整机占位符：[$v]"
+done
+_serial_is_bogus "12345678" \
+  && bad "顺数串不许进共用名单（一批假内存条全写 12345678 时要判重复）" "不是占位符" "bogus" \
+  || ok "顺数串不许进共用名单（一批假内存条全写 12345678 时要判重复）"
+
+# get_serial 端到端：整机那一格是占位符就退主板，主板也是就退 MAC
+serial_from() (
+  SYS="$1" BRD="$2"
+  have() { [[ "$1" == dmidecode ]] || command -v "$1" >/dev/null 2>&1; }
+  dmidecode() {
+    case "$2" in
+      system-serial-number)    printf '%s\n' "$SYS" ;;
+      baseboard-serial-number) printf '%s\n' "$BRD" ;;
+    esac
+  }
+  get_serial
+)
+check "整机写 TBD by OEM -> 退到主板序列号" "24003702CHK04234" \
+      "$(serial_from "TBD by OEM" "24003702CHK04234")"
+check "整机写 123456789 -> 退到主板序列号" "24003702CHK04234" \
+      "$(serial_from "123456789" "24003702CHK04234")"
+check "整机写 0123456789ABCDEF -> 退到主板序列号" "24003702CHK04234" \
+      "$(serial_from "0123456789ABCDEF" "24003702CHK04234")"
+check "主板写 Type2 - Board Serial Number -> 退到 MAC" "UNKNOWN-" \
+      "$(serial_from "Not Applicable" "Type2 - Board Serial Number" | cut -c1-8)"
+check "真整机序列号照原样" "9800202107245263" \
+      "$(serial_from "9800202107245263" "24003702CHK04234")"
+
 # ================================================================
 echo
 echo "=== 三份占位符名单必须一致（shell / awk / Python）==="
@@ -648,9 +690,11 @@ BOGUS_CORE=(
   "Not Present" "Empty" "O.E.M." "System Manufacturer" "System Product Name"
   "System Serial Number" "0123456789" "<BAD INDEX>" "<OUT OF SPEC>" "-" "--"
   "............" "____" ".-._"
+  "TBD by OEM" "Not Applicable" "Type2 - Board Serial Number" "Chassis Serial Number"
 )
 # 反面样本：这些是**真值**，三处都不许当成占位符。
-BOGUS_REAL=( "24003702CHK04234" "21204-00012" "Supermicro" "PWS-2K21A-1R" "100NA460736" "SN.123-XY" )
+# 12345678 在共用名单里是真值：顺数串只在整机/主板序列号那一级才算占位符。
+BOGUS_REAL=( "24003702CHK04234" "21204-00012" "Supermicro" "PWS-2K21A-1R" "100NA460736" "SN.123-XY" "12345678" )
 
 # ---- 1) shell ----
 _n_bad=0
@@ -717,6 +761,18 @@ print("%d %d" % (len(miss), len(kill)))
 PYEOF
   )"
   check "Python（BOGUS/clean）认得出核心名单里的每一个，且不误杀真值" "0 0" "$_py_out"
+  # 整机/主板序列号那一级的顺数串，和 shell 的 _machine_serial_is_bogus 同一口径
+  _py_out="$(python3 - "$LIB/../report/generate_report.py" <<'PYEOF'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("gr", sys.argv[1])
+gr = importlib.util.module_from_spec(spec); spec.loader.exec_module(gr)
+fill = ["TBD by OEM", "123456789", "0123456789ABCDEF", "123456", "Chassis Serial Number"]
+real = ["24003702CHK04234", "9800202107245263", "12345", "1234567890XYZ", "ABCDEF0123"]
+print("%d %d" % (sum(gr.clean_machine_serial(v) is not None for v in fill),
+                 sum(gr.clean_machine_serial(v) is None for v in real)))
+PYEOF
+  )"
+  check "Python（clean_machine_serial）认得出顺数串，且不误杀真序列号" "0 0" "$_py_out"
 else
   echo "  (没装 python3，跳过 Python 那一份)"
 fi
