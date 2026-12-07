@@ -182,13 +182,18 @@ count_lines() {
 result_add() {
   local id="$1" name="$2" status="$3" detail="$4" ref="${5:-}" origin="${6:-}"
   mkdir -p "$RUN_DIR"
-  jq -cn \
-    --arg id "$id" --arg name "$name" --arg status "$status" \
-    --arg detail "$detail" --arg ref "$ref" --arg t "$(ts)" \
-    --arg origin "$origin" \
-    '{id:$id,name:$name,status:$status,detail:$detail,ref:$ref,time:$t}
-     + (if $origin == "" then {} else {origin:$origin} end)' \
-    >> "$RUN_DIR/results.jsonl"
+  if [[ -f "$RUN_DIR/run_manifest.json" ]]; then
+    python3 -I "${BASH_SOURCE[0]%/*}/run_state.py" result "$RUN_DIR" \
+      "$id" "$name" "$status" "$detail" "$ref" "$origin" "$(ts)" "${7:-}" || return 1
+  else
+    jq -cn \
+      --arg id "$id" --arg name "$name" --arg status "$status" \
+      --arg detail "$detail" --arg ref "$ref" --arg t "$(ts)" \
+      --arg origin "$origin" \
+      '{id:$id,name:$name,status:$status,detail:$detail,ref:$ref,time:$t}
+       + (if $origin == "" then {} else {origin:$origin} end)' \
+      >> "$RUN_DIR/results.jsonl"
+  fi
 
   # 屏幕上只打 id 和状态，绝不打 detail —— detail 是给报告用的中文，
   # Linux 文本控制台显示不了中文，直接输出会变成一屏 ◆◆◆。
@@ -230,7 +235,7 @@ metric_add() {
 # 读 CPU 最高温度（摄氏整数）。读不到输出空。
 # 直接读 hwmon，比每次 fork 一个 sensors 快得多——压测期间每 5 秒采一次。
 cpu_temp_max_c() {
-  local max="" f v name
+  local max="" f v name d
   for d in /sys/class/hwmon/hwmon*; do
     [[ -r "$d/name" ]] || continue
     name="$(<"$d/name")"
@@ -247,10 +252,15 @@ cpu_temp_max_c() {
       [[ -z "$max" || v -gt max ]] && max="$v"
     done
   done
-  # 退路：内核 thermal zone
+  if [[ -z "$max" && -n "${RAW_DIR:-}" ]]; then
+    max="$(python3 -I "${BASH_SOURCE[0]%/*}/inventory.py" temps "$RAW_DIR" "${BMC_LIVE_FILE:-/dev/null}" |
+      awk 'NR==1 || $2>m {m=$2} END{print m}')"
+  fi
+  # Only CPU thermal zones describe a processor temperature.
   if [[ -z "$max" ]]; then
     for f in /sys/class/thermal/thermal_zone*/temp; do
-      [[ -r "$f" ]] || continue
+      [[ -r "$f" && -r "${f%/temp}/type" ]] || continue
+      case "$(<"${f%/temp}/type")" in x86_pkg_temp|cpu_thermal|cpu-thermal) ;; *) continue ;; esac
       v="$(<"$f")"
       [[ "$v" =~ ^[0-9]+$ ]] || continue
       v=$(( v / 1000 ))
@@ -711,23 +721,23 @@ scope_label() {
 #     范围里都要跑：它们查的是"这一轮机器整体有没有报错"，和压了哪个部件无关。
 #     info 没压测，所以不跑。
 #   * **verify_ecc 在 cpu 范围也跑**：CPU 满载会把内存也带起来，ECC 计数照样有意义。
-#   * **info 跑性能基准、不跑压测也不跑专项验证**：基准都是几十秒的事，
-#     而且一个字节都不往盘上写（bench_disk_bw 是只读的）。
+#   * info 只采集已有的硬件状态，跳过网络自检、性能基准和加载态判定。
 scope_runs() {
   local group="${1:-}" scope="${2:-${KLB_SCOPE:-full}}" allow=""
   case "$group" in
-    inventory|platform|conform|nic)  allow="full cpu mem gpu disk info" ;;
-    gpu_health)                      allow="full gpu info" ;;
-    bench_cpu)                       allow="full cpu info" ;;
-    bench_mem)                       allow="full mem info" ;;
-    bench_gpu)                       allow="full gpu info" ;;
-    bench_disk)                      allow="full disk info" ;;
+    inventory|platform|conform)      allow="full cpu mem gpu disk info" ;;
+    nic)                             allow="full cpu mem gpu disk" ;;
+    gpu_health)                      allow="full gpu" ;;
+    bench_cpu)                       allow="full cpu" ;;
+    bench_mem)                       allow="full mem" ;;
+    bench_gpu)                       allow="full gpu" ;;
+    bench_disk)                      allow="disk" ;;
     validate_cpu)                    allow="full cpu" ;;
     validate_gpu)                    allow="full gpu" ;;
     stress_cpu)                      allow="full cpu" ;;
     stress_mem)                      allow="full mem" ;;
     stress_gpu)                      allow="full gpu" ;;
-    stress_disk)                     allow="full disk" ;;
+    stress_disk)                     allow="disk" ;;
     verify_ecc)                      allow="full cpu mem" ;;
     verify_throttle)                 allow="full cpu" ;;
     verify_disk)                     allow="full disk" ;;
@@ -751,9 +761,8 @@ scope_runs() {
     #    这里去掉的是"再用绝对状态复述一遍"，不是唯一的那条检出路径。
     sensors_state)                   allow="full" ;;
     # 链路判定要有意义，前提是这一轮真把卡跑起来过（见 collect.sh 的
-    # PCIE_LOADED_BDFS）。full / gpu 都会跑显卡；info 那一档虽然不压测，
-    # 但显卡带宽基准照跑，读数同样是加载态的。
-    pcie_link)                       allow="full gpu info" ;;
+    # PCIE_LOADED_BDFS）。仅 full / gpu 有显卡加载阶段。
+    pcie_link)                       allow="full gpu" ;;
     # 认不出来的组名一律跑。新加判定忘了登记的后果应该是"多跑一项"，
     # 不是"从报告里静悄悄消失"——后者没有任何人会发现。
     *)                               return 0 ;;
@@ -854,7 +863,7 @@ _serial_is_bogus() {
       |"unknown"|"n/a"|"na"|"o.e.m."|"empty"|"not present"|"0123456789" \
       |"no dimm"|"system manufacturer"|"system product name" \
       |"system serial number"|"<bad index>"|"<out of spec>"|"-"|"--" \
-      |"tbd by oem"|"not applicable") return 0 ;;
+      |"tbd by oem"|"not applicable"|"/psn/") return 0 ;;
   esac
   # "To be filled by O.E.M." 各家大小写和尾巴都不一样，前缀再兜一道
   # BIOS/FRU 常用全标点占位；两边相同不代表读到了有效序列号。
@@ -889,6 +898,9 @@ get_serial() {
       s="$(dmidecode -s baseboard-serial-number 2>/dev/null | grep -v '^#' | head -1)"
     fi
   fi
+  if _machine_serial_is_bogus "$s" && [[ -s "${RAW_DIR:-}/ipmi-fru.txt" ]]; then
+    s="$(fru_serial "$RAW_DIR/ipmi-fru.txt" product)"
+  fi
   if _machine_serial_is_bogus "$s"; then
     local mac
     mac="$(cat /sys/class/net/*/address 2>/dev/null | grep -v '00:00:00:00:00:00' | head -1 | tr -d ':')"
@@ -896,4 +908,91 @@ get_serial() {
   fi
   # 文件名安全化
   printf '%s' "$s" | tr -cd 'A-Za-z0-9._-' | cut -c1-40
+}
+
+# One stable UUID per run. RTC only determines display and folder names.
+run_identity() {
+  CLIENT_RUN_ID="$(cat /proc/sys/kernel/random/uuid)" || return 1
+  CLOCK_SUSPECT=0
+  CLOCK_QUALITY=rtc
+  [[ "${CLOCK_SYNCED:-0}" == 1 ]] && CLOCK_QUALITY=synced
+  local epoch built
+  epoch="$(date +%s)"
+  built="$(date -d "${BUILD_DATE:-2024-01-01}" +%s)" || return 1
+  if (( epoch < built )); then
+    CLOCK_SUSPECT=1
+    CLOCK_QUALITY=invalid
+    RUN_STAMP="undated_${CLIENT_RUN_ID}"
+  else
+    RUN_STAMP="$(date '+%Y%m%d_%H%M%S')"
+  fi
+}
+
+run_state() { python3 -I "${KLB_ROOT}/lib/run_state.py" "$1" "$RUN_DIR" "${@:2}"; }
+
+run_begin() {
+  run_state init "$CLIENT_RUN_ID" "${KLBURN_EDITION:-full}" "$1" "$CLOCK_QUALITY" "${PLATFORM_BUILD_ID:-}" "$$" || return 1
+  python3 -I "$KLB_ROOT/lib/run_state.py" watch "$RUN_DIR" 2>>"$MAIN_LOG" &
+  STATE_PID=$!
+  if [[ "${KLBURN_EDITION:-full}" == mem ]]; then start_live_upload; fi
+}
+
+start_live_upload() {
+  if [[ -n "${PLATFORM_LEASE_IFACE:-}" && -z "${LIVE_UPLOAD_PID:-}" && -f "$PLATFORM_UPLOAD_CONF" ]]; then
+    python3 -I "$KLB_ROOT/lib/platform_upload.py" --live --config "$PLATFORM_UPLOAD_CONF" \
+      --run-dir "$RUN_DIR" --version "${KLBURN_VERSION:-}" >>"$MAIN_LOG" 2>&1 &
+    LIVE_UPLOAD_PID=$!
+  fi
+}
+
+run_stop_workers() {
+  local pid pids=("${LIVE_UPLOAD_PID:-}" "${BMC_SAMPLER_PID:-}")
+  if [[ "${1:-}" != telemetry ]]; then
+    pids+=("${STATE_PID:-}")
+    STATE_PID=""
+  fi
+  for pid in "${pids[@]}"; do
+    [[ -n "$pid" ]] || continue
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  done
+  LIVE_UPLOAD_PID=""; BMC_SAMPLER_PID=""
+  if [[ -n "${PLATFORM_LEASE_IFACE:-}" ]]; then
+    net_release "$PLATFORM_LEASE_IFACE"
+    PLATFORM_LEASE_IFACE=""
+  fi
+}
+
+report_saved_line() {
+  local formats=HTML
+  [[ -s "$1" ]] || return 0
+  [[ ! -s "${1%.html}.pdf" ]] || formats="HTML / PDF"
+  if [[ "${KLBURN_LANG:-en}" == zh && "${KLB_DISK_CJK:-0}" == 1 ]]; then
+    printf '  检测报告（%s）已保存\n' "$formats"
+  else
+    printf '  Test report (%s) saved\n' "$formats"
+  fi
+}
+
+run_console() {
+  local entry="$1" terminal marker requested="${KLBURN_LANG:-en}" active=""
+  if [[ -n "${KLB_FB_MARKER:-}" ]]; then
+    : > "$KLB_FB_MARKER" || exit 1
+    export KLBURN_LANG=zh KLB_DISK_CJK=1 LC_ALL=C.UTF-8
+    return
+  fi
+  export KLBURN_LANG=en KLB_DISK_CJK=0
+  [[ -r /sys/class/tty/console/active ]] && active="$(</sys/class/tty/console/active)"
+  case " $active " in *" ttyS"*|*" ttyAMA"*|*" hvc"*|*" ttyUSB"*) return 0 ;; esac
+  [[ "$requested" == zh && "${TERM:-}" == linux && -c /dev/fb0 && -t 0 && -t 1 ]] || return 0
+  terminal="$(tty)"
+  [[ "$terminal" =~ ^/dev/tty[0-9]+$ ]] && command -v fbterm >/dev/null || return 0
+  marker="$(mktemp -d /tmp/klburn-vt.XXXXXX)" || return 0
+  KLB_FB_MARKER="$marker/started" LC_ALL=C.UTF-8 fbterm --font-names='Noto Sans Mono CJK SC' \
+    --font-size=16 -- /bin/bash "$entry" < /proc/self/fd/0
+  local rc=$?
+  if [[ -e "$marker/started" ]]; then
+    rm "$marker/started"; rmdir "$marker"; exit "$rc"
+  fi
+  rmdir "$marker"
 }

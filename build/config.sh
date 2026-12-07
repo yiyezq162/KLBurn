@@ -11,7 +11,7 @@
 # ⚠️ 改完脚本要「先 bump 再构建」。0.3.0 就栽过一次：ISO 构建完之后又改了
 # core.sh/collect.sh 却没动版本号，于是现场那根盘自称 0.3.0、跑的却是修复前的
 # 代码（lshw 卡满 90s、屏幕上冒 Killed），对着仓库怎么看都对不上。
-KLBURN_VERSION="1.11.14"
+KLBURN_VERSION="2.0.0"
 
 # ================================================================
 # 版本（edition）：这张盘是整机全测盘，还是内存专用盘
@@ -52,6 +52,10 @@ esac
 # 报告抬头显示的公司名。可以写中文，report.html 里显示正常。
 # 注意：开机那个 banner 是 Linux 文本控制台，显示不了中文，
 #      所以公司名含中文时 banner 上不显示它（只在报告里出现），这是正常的。
+KLBURN_LANG="${KLBURN_LANG:-zh}"
+OPEN_SOURCE_URL="https://github.com/yiyezq162/KLBurn"
+INTERNAL_ATTRIBUTION_TPL="由 {display_name} 构建"
+INTERNAL_ATTRIBUTION_TPL_EN="Built by {display_name}"
 COMPANY_NAME="KLBurn"
 
 # 报告大标题（客户报告和内部报告共用这一个主标题）。
@@ -376,7 +380,7 @@ PKGS_MISC=(
 # 选微米黑（5MB）而不是 Noto CJK（89MB）：两个都试过，出来的页面肉眼没差别，
 # 微米黑那版 PDF 反而更小（317KB vs 728KB）。
 PKGS_REPORT=(
-  weasyprint fonts-wqy-microhei
+  weasyprint fonts-noto-cjk
 )
 # 仅 full 的破坏性硬盘确认屏使用；复用报告已有的中文字体。
 PKGS_DISK_CONSOLE=(fbterm)

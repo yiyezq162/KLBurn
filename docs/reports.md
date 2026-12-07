@@ -25,6 +25,9 @@ out\20260810_202916_2x-INTEL-XEON-GOLD-6530_512GB_Full\
 ├── 20260810_202916_..._Full.pdf    ✅ 同一份内容的 PDF
 │
 ├── meta.json                          这一轮的参数：版本、范围、档位、阈值、时间预算；平台私有构建另有 platform_build_id
+├── run_manifest.json                  v2 轮次 UUID、阶段、时钟可信度和交付物路径
+├── events.jsonl                        阶段心跳和顺序号
+├── customer_report.json                可随机器交付的结构化清单与结论
 ├── results.jsonl                      每条判定一行 —— **整机结论就是从这里算的**
 ├── metrics.jsonl                      零散实测数值
 ├── klburn.log                         全程运行日志
@@ -83,11 +86,18 @@ out\20260810_202916_2x-INTEL-XEON-GOLD-6530_512GB_Full\
 | 产物 | 去哪儿 |
 |---|---|
 | **和目录同名的 `.html` / `.pdf`** | ✅ **随机器交付** |
+| **customer_report.json** | 客户或自动化读取设备和判定的字段白名单 |
 | 其余全部（含 `raw\` 整个目录） | ❌ 内部留档 |
 
 > **`raw\` 里那份 `INTERNAL_*.html` 放在 `raw\` 里是防手滑**：客户要的是那个
-> 和目录同名的文件，`raw\` 整个目录不外发。屏幕上收尾那一屏也会单独黄字提示
-> 「engineering copy - do NOT send out」。
+> 和目录同名的文件，`raw\` 整个目录不外发。收尾屏只报告本地检测报告已保存。
+
+R1 使用深色页眉和白色正文，保持原范围的硬件清单、设置、固件、基准及验证结论。
+已取得分享地址的内部联网构建可嵌入 SVG 二维码。`/s/{token}` 返回沙箱 HTML，
+`report.pdf` 和 `data.json` 是该链接下的子路径；直接请求分享地址并指定
+`Accept: application/json` 也可读取客户 JSON。磁盘寿命、通电时长、工具名及原始日志不进入客户 JSON。
+v2 的结果沿用旧字段并增加顺序号、单调时间和证据引用。旧 run 可继续读取。
+时钟早于构建日期时使用 `undated_<UUID>`，报告提示时间未知。
 
 > **`SHA256SUMS` 只落文件、不进报告。**用途很具体：半年后客户拿一份报告来问，
 > 我们能证明自己归档的那份和他手上那份是不是同一份。客户手上没有 `raw\`，

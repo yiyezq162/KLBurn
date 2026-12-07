@@ -239,6 +239,7 @@ dmesg_error_kinds() {
 dmesg_error_family() {
   local l="${1:-}"
   case "$l" in
+    *"GSP boot and adapter initialization failed"*) printf '显卡固件启动及适配器初始化失败' ;;
     *"GPU lost from the bus"*|*NV_ERR_GPU_IS_LOST*|*"has fallen off the bus"*)
       printf '显卡/扩展卡从 PCIe 总线上掉线' ;;
     *"in FAULT state"*|*"killing adapter"*|*"reset adapter never cleared"*|*"Reset failed"*)
@@ -248,7 +249,7 @@ dmesg_error_family() {
     # 被写成「CPU 机器检查异常（MCE）644 条」，客户读成 CPU 坏了。
     *"}[Hardware Error]"*|*"] [Hardware Error]"*)
       printf '固件上报的硬件错误' ;;
-    *"Machine Check"*|*"Hardware Error"*)
+    *"Machine Check"*|*"mce: [Hardware Error]"*)
       printf 'CPU 机器检查异常（MCE）' ;;
     *"EDAC MC"*" CE "*|*"EDAC MC"*" UE "*|*Uncorrected*|*uncorrectable*)
       printf '内存 ECC 错误' ;;
@@ -438,6 +439,18 @@ dmesg_scan_hw_errors() {
   return 0
 }
 
+# A BERT skipped-record notice describes previous firmware evidence.
+dmesg_bert_history() {
+  local file="$1" kept="$2"
+  local pattern='BERT: \[Hardware Error\]: Skipped [0-9]+ error records?([.]|$)'
+  if grep -E "$pattern" "$file" > "$kept"; then
+    grep -Ev "$pattern" "$file" > "${file}.filtered" || true
+    mv "${file}.filtered" "$file"
+    result_add "verify_bert_${3}" "固件历史错误记录（BERT）" "$ST_WARN" \
+      "固件报告跳过历史错误记录，无法据此定位部件，也无证据表明由本轮测试触发。" "raw/${kept##*/}"
+  fi
+}
+
 # 开机与采集阶段的内核日志复查。
 #
 # 为什么非要单独来一项：verify_dmesg 扫的是 delta（测后减测前），
@@ -461,6 +474,7 @@ verify_dmesg_boot() {
 
   dmesg_scan_hw_errors "$RAW_DIR/dmesg-pre.txt" "$RAW_DIR/dmesg-errors-boot.txt"
   # 可纠正的 PCIe 错误单独拎出来（见 dmesg_split_corrected_pcie），n 只数其余的
+  dmesg_bert_history "$RAW_DIR/dmesg-errors-boot.txt" "$RAW_DIR/bert-boot.txt" boot
   local boot_hard; boot_hard="$(mktemp)"
   dmesg_split_corrected_pcie "$RAW_DIR/dmesg-errors-boot.txt" \
     "$boot_hard" "$RAW_DIR/dmesg-corrected-pcie-boot.txt"
@@ -500,13 +514,34 @@ verify_dmesg() {
 
   # 取压测期间新增的那部分
   if [[ -f "$RAW_DIR/dmesg-pre.txt" ]]; then
-    comm -13 <(sort "$RAW_DIR/dmesg-pre.txt") <(sort "$RAW_DIR/dmesg-post.txt") \
+    awk 'FILENAME==ARGV[1] { seen[$0]++; next } seen[$0]>0 {seen[$0]--;next} {print}' "$RAW_DIR/dmesg-pre.txt" "$RAW_DIR/dmesg-post.txt" \
       > "$RAW_DIR/dmesg-delta.txt" 2>/dev/null || cp "$RAW_DIR/dmesg-post.txt" "$RAW_DIR/dmesg-delta.txt"
   else
     cp "$RAW_DIR/dmesg-post.txt" "$RAW_DIR/dmesg-delta.txt"
   fi
 
   dmesg_scan_hw_errors "$RAW_DIR/dmesg-delta.txt" "$RAW_DIR/dmesg-errors.txt"
+  dmesg_bert_history "$RAW_DIR/dmesg-errors.txt" "$RAW_DIR/bert-delta.txt" delta
+  if [[ -f "$RAW_DIR/dmesg-pre.txt" ]]; then
+    local addr status cause detail
+    python3 -I "${BASH_SOURCE[0]%/*}/gpu_events.py" delta "$RAW_DIR/dmesg-delta.txt" > "$RAW_DIR/gpu-delta.txt"
+    while IFS='|' read -r addr status cause; do
+      case "$status" in
+        SKIP) detail="驱动不支持该卡，此项不影响整机结论。" ;;
+        WARN) detail="显卡初始化异常，现有记录无法区分具体卡与驱动兼容性。" ;;
+        FAIL)
+          case "$cause" in
+            *lost*) detail="显卡从 PCIe 总线掉线。" ;;
+            *gsp*) detail="压力测试期间显卡固件启动失败。" ;;
+            *) detail="压力测试期间显卡适配器初始化失败。" ;;
+          esac
+          # Keep the common kernel verdict in agreement with the per-device result.
+          [[ "$cause" == *lost* ]] || printf 'NVRM: GPU %s %s\n' "${addr:-?}" "$detail" >> "$RAW_DIR/dmesg-errors.txt" ;;
+        *) continue ;;
+      esac
+      result_add verify_gpu_adapter "显卡运行状态" "$status" "${addr:+$addr：}$detail" "raw/gpu-delta.txt" "" "$addr"
+    done < "$RAW_DIR/gpu-delta.txt"
+  fi
   local hard; hard="$(mktemp)"
   dmesg_split_corrected_pcie "$RAW_DIR/dmesg-errors.txt" \
     "$hard" "$RAW_DIR/dmesg-corrected-pcie.txt"
@@ -809,6 +844,7 @@ verify_disk_selftest() {
   for item in "${SMART_TARGETS[@]:-}"; do
     [[ -n "$item" ]] || continue
     IFS='|' read -r key dev dtype <<< "$item"
+    [[ " ${DISK_SELFTEST_STARTED[*]:-} " == *" $key "* ]] || continue
     t="$(cat "$RAW_DIR/smart-pre/${key}.dtype" 2>/dev/null || true)"
     if [[ -n "$t" ]]; then
       capture "smart-selftest/${key}.txt" smartctl -l selftest -d "$t" "$dev" || true
@@ -900,19 +936,23 @@ ipmi_sensor_scan() {
     NF >= 10 {
       name = t($1); val = t($2); unit = t($3)
       lnr = t($5); lcr = t($6); lnc = t($7); unc = t($8); ucr = t($9); unr = t($10)
-      if (!isnum(val)) next
+      status = tolower(t($4))
+      if (!isnum(val) || status ~ /^(ns|na|of)$/) next
+      # Unpopulated temperature channels can encode -60 C with nr asserted.
+      if (unit == "degrees C" && val + 0 == -60) next
       lo_c = isnum(lcr) ? lcr + 0 : (isnum(lnr) ? lnr + 0 : "")
       hi_c = isnum(ucr) ? ucr + 0 : (isnum(unr) ? unr + 0 : "")
       lo_w = isnum(lnc) ? lnc + 0 : ""
       hi_w = isnum(unc) ? unc + 0 : ""
-      if (lo_c == "" && hi_c == "" && lo_w == "" && hi_w == "") next
+      if (lo_c == "" && hi_c == "" && lo_w == "" && hi_w == "" && status != "nr") next
       v = val + 0
       lvl = "ok"; why = ""
       if      (lo_c != "" && v < lo_c) { lvl = "crit"; why = "低于主板设定的临界下限 " fmt(lo_c) }
       else if (hi_c != "" && v > hi_c) { lvl = "crit"; why = "高于主板设定的临界上限 " fmt(hi_c) }
       else if (lo_w != "" && v < lo_w) { lvl = "warn"; why = "低于主板设定的告警下限 " fmt(lo_w) }
       else if (hi_w != "" && v > hi_w) { lvl = "warn"; why = "高于主板设定的告警上限 " fmt(hi_w) }
-      if (lvl == "crit" && v == 0) lvl = "zero"
+      if (status == "nr") { lvl = "crit"; why = "管理控制器报告不可恢复状态" }
+      if (lvl == "crit" && v == 0 && (status != "nr" || on_noac_psu(name))) lvl = "zero"
       # ⚠️ **只有"读数恰好为 0"这一档才降级。** 同一路电源的散热片温度真超了
       #    上限，那是 crit，照样得亮 —— 没进电和部件过热是两回事。
       if (lvl == "zero" && on_noac_psu(name)) lvl = "noac"
@@ -939,7 +979,8 @@ ipmi_sensor_phrase() {
     percent)      cat="占比";  u="%" ;;
     *)            cat="读数";  u="${unit}" ;;
   esac
-  printf '%s %s：%s %s，%s %s' "$cat" "$name" "$val" "$u" "$why" "$u"
+  printf '%s %s：%s %s，%s' "$cat" "$name" "$val" "$u" "$why"
+  [[ "$why" != *[0-9] ]] || printf ' %s' "$u"
 }
 
 verify_bmc_sensors() {
@@ -1042,7 +1083,7 @@ verify_all() {
     # 自检是 PHASE 1 发起的，这里只读结果。排在 collect_smart post 之后没关系
     # （它自己跑自己的 smartctl -l selftest），但必须在 verify_all 里 ——
     # 少了这一句，盘在后台白跑一遍自检，没人去看结果。
-    verify_disk_selftest
+    [[ "$KLB_SCOPE" == disk && "${DISK_CONFIRMED:-0}" == 1 ]] && verify_disk_selftest
   fi
   # 计数器测后快照。必须排在下面三条判定之前 —— 它们读的就是这份。
   collect_counters "post"

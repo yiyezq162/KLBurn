@@ -101,23 +101,23 @@ nlines() { printf '%s' "$(printf '%s\n' "$1" | grep -c . || true)"; }
 # ================================================================
 echo "=== 框线基元 ==="
 
-check "box_rule 是 ASCII 等号框线" "+==========+" "$(box_rule 12)"
-check "box_sep  是 ASCII 减号框线" "+----------+" "$(box_sep 12)"
-check "box_row  左对齐并补满"      "|  hi      |" "$(box_row 12 '  hi')"
+check "box_rule 是 H2+ Open-Right 细横线（无 +===+ / 无右侧 +）" "------------" "$(box_rule 12)"
+check "box_sep  是 H2+ Open-Right 细分隔线（无 +---+ / 无右侧 +）" "------------" "$(box_sep 12)"
+check "box_row  左对齐并补满（无右侧 |）"                     "|  hi       " "$(box_row 12 '  hi')"
 LONGROW="$(box_row 12 'aaaaaaaaaaaaaaaaaaaa')"
 check "box_row  超长内容要截断而不是撑长" "12" "${#LONGROW}"
 
 check "str_put 盖在中间且不改变总长度" "abc CD hi" "$(str_put 'abcdefghi' 3 ' CD ')"
 check "str_put 越界要裁掉，不许把行撑长" "9" \
-      "$(printf '%s' "$(str_put 'abcdefghi' 7 'XXXXXX')" | wc -c)"
+      "$(printf '%s' "$(str_put 'abcdefghi' 7 'XXXXXX')" | wc -c | tr -d ' ')"
 check "str_put 起点在行外时原样返回" "abcdefghi" "$(str_put 'abcdefghi' 99 'X')"
 
 HDR="$(box_row3 80 'LEFT' 'MIDDLE' 'RIGHT')"
 check "box_row3 三段都在" "yes" \
       "$(if [[ "$HDR" == *LEFT* && "$HDR" == *MIDDLE* && "$HDR" == *RIGHT* ]]; then echo yes; else echo no; fi)"
 assert_width "box_row3" "$HDR" 80
-check "box_row3 的右段确实贴右边" "yes" \
-      "$(if [[ "$HDR" == *"RIGHT  |" ]]; then echo yes; else echo no; fi)"
+check "box_row3 的右段确实贴右边且无右侧竖线" "yes" \
+      "$(if [[ "$HDR" == *"RIGHT  " && "$HDR" != *"|" ]]; then echo yes; else echo no; fi)"
 
 # ascii_clean 是整条"屏幕不许有非 ASCII"不变量的唯一收口处
 check "ascii_clean 吃掉中文" "abc" "$(ascii_clean 'a中b文c')"
@@ -400,8 +400,8 @@ panel="$(cfg_panel 80 '2026-08-02 14:33:07')"
 # 1.7.3 起版本号在标题条上、页名在框内那一行，分两行
 check "标题条上有产品名和版本号" "1" \
       "$(printf '%s\n' "$panel" | grep -c 'KLBurn v9.9.9.*Server Factory Burn-in Test.*2026-08-02' || true)"
-check "框内那行写着当前是哪一页" "1" \
-      "$(printf '%s\n' "$panel" | grep -c '^|.*CONFIGURATION REVIEW.*|$' || true)"
+check "框内那行写着当前是哪一页（Open-Right 无右竖线）" "1" \
+      "$(printf '%s\n' "$panel" | grep -c '^|.*CONFIGURATION REVIEW' || true)"
 check "六个分区标题都在" "6" \
       "$(printf '%s\n' "$panel" | grep -cE '^\|  (SYSTEM|CPU|MEMORY|STORAGE|GPU|PLATFORM) ' || true)"
 
@@ -433,11 +433,12 @@ echo "=== 源码层面的守卫 ==="
 check "ui.sh 里不许再出现 \\033[A 这种把光标往回挪的写法（§11-14）" "0" \
       "$(grep -n '033\[[0-9]*A' "$LIB/ui.sh" | grep -vE '^[0-9]+:[[:space:]]*#' | grep -c . || true)"
 
-# Unicode 制表符：源码里就不许有。等它跑到 BMC 屏幕上再发现就晚了。
-# U+2500~U+257F 的 UTF-8 编码以 e2 94 / e2 95 开头（中文是 e4~e9，不会误伤注释）。
-BOXDRAW=$(( $(LC_ALL=C grep -c $'\xe2\x94' "$LIB/ui.sh" || true) \
-          + $(LC_ALL=C grep -c $'\xe2\x95' "$LIB/ui.sh" || true) ))
-check "ui.sh 里没有 Unicode 制表符（BMC 的 KVM 上会变乱码）" "0" "$BOXDRAW"
+# ASCII 回退模式下绝不产出任何 Unicode 制表符或非 ASCII 字节（BMC/串口控制台安全）
+ASCII_PRIMS="$(KLB_TUI_ASCII=1; KLB_DISK_CJK=0; panel_palette 0; box_rule 40; box_row3 40 L M R; box_sep 40; box_row 40 '  Model 华为 TaiShan'; dash_progress 40 30 100; box_rule 40)"
+BOXDRAW=$(( $(LC_ALL=C grep -c $'\xe2\x94' <<< "$ASCII_PRIMS" || true) \
+          + $(LC_ALL=C grep -c $'\xe2\x95' <<< "$ASCII_PRIMS" || true) \
+          + $(LC_ALL=C grep -c $'\xe2\x96' <<< "$ASCII_PRIMS" || true) ))
+check "ASCII 回退模式下不输出 Unicode 制表符/块字符（BMC KVM 安全）" "0" "$BOXDRAW"
 
 # 仪表盘的前提：压测期间没有别人往控制台写。
 FT="$ROOT/rootfs/opt/klburn/factory-test.sh"
@@ -561,10 +562,10 @@ brand_fit 36; check "放不下就退成一行（宁可丢装饰，不丢数据�
 brand_fit 39; check "刚好差一行也退" "1" "$(brand_rows)"
 ROWS=50; BRAND_COMPACT=0
 
-# ---- 颜色：绿色，不是反显 ----
+# ---- 颜色：H2+ 冷青（Cold-Cyan），不是反显 ----
 panel_palette 1
-check "大字标题是绿色的" "yes" \
-      "$(if [[ "$(brand_bar 80 x)" == *$'\033[1;32m'* ]]; then echo yes; else echo no; fi)"
+check "大字标题是冷青色的（H2+ Cold-Cyan）" "yes" \
+      "$(if [[ "$(brand_bar 80 x)" == *$'\033[1;36m'* ]]; then echo yes; else echo no; fi)"
 # 反显（背景色）在真控制台上是一整条扎眼的色块，和 ASCII 框线是两种视觉语言。
 check "界面上任何地方都不许用反显/背景色" "0" \
       "$(brand_bar 80 x | grep -c '4[0-7]m' || true)"
@@ -803,7 +804,7 @@ check "掉线那行要告诉现场去看报告" "1" \
 assert_ascii "掉卡帧" "$FRAME_LOST"
 
 # 框线那部分必须还是齐的（大字标题本来就窄，不参与列宽断言）
-box_only() { printf '%s\n' "$1" | grep -E '^[|+]' ; }
+box_only() { printf '%s\n' "$1" | grep -E '^[|-]' ; }
 assert_width "掉卡帧的框线部分" "$(box_only "$FRAME_LOST")" 80
 assert_width "正常帧的框线部分" "$(box_only "$FRAME_OK")" 80
 

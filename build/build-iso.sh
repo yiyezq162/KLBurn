@@ -377,6 +377,7 @@ log "源码版本: ${KLBURN_VERSION}  git ${GIT_COMMIT}${GIT_DIRTY}"
 
 # 追加到暂存的 config.sh 末尾，chroot-setup.sh source 它时就能拿到，
 # 不用额外开一条传参通道。注意只改暂存副本，不碰仓库里的 build/config.sh。
+case "$KLBURN_LANG" in en|zh) ;; *) die "KLBURN_LANG 必须是 en 或 zh";; esac
 cat >> "$STAGE/config.sh" <<EOF
 
 # ---------- 以下由 build-iso.sh 在构建时追加，勿手改 ----------
@@ -385,6 +386,7 @@ GIT_COMMIT="${GIT_COMMIT}${GIT_DIRTY}"
 # 没有外面的环境变量，不钉死的话 \`--edition mem\` 在 chroot 里会读回
 # 默认的 full，于是开机自启的还是整机全测脚本 —— 而且不会有任何报错。
 KLBURN_EDITION="${KLBURN_EDITION}"
+KLBURN_LANG="${KLBURN_LANG}"
 MEM_BURN_SECONDS="${MEM_BURN_SECONDS}"
 # chroot 里没有 vendor/ 目录，自动检测得不出正确答案，这里钉死外面算好的结论
 INCLUDE_NVIDIA="${INCLUDE_NVIDIA}"

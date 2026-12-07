@@ -419,6 +419,10 @@ try_sync_clock_via_network() {
         if sync_clock_now "$srv"; then synced=1; CLOCK_SOURCE="network"; break; fi
       done
 
+      if [[ "${KLBURN_EDITION:-full}" == mem && -f "$PLATFORM_UPLOAD_CONF" ]]; then
+        PLATFORM_LEASE_IFACE="$ifn"
+        break
+      fi
       net_release "$ifn"
       (( synced )) && break
     done < <(net_phys_ifaces)
@@ -855,7 +859,7 @@ net_test() {
     return
   fi
 
-  local linked=0 okcnt=0
+  local linked=0 okcnt=0 live_candidate=""
   local problems=() nolink=()
 
   for ifn in "${ifaces[@]}"; do
@@ -898,6 +902,9 @@ net_test() {
         local rc=$?
         (( rc == 127 )) && res="NO_CLIENT" || res="NO_DHCP"
       fi
+      if [[ -f "$PLATFORM_UPLOAD_CONF" && -n "$gw" && -n "$ip4" && -z "$live_candidate" ]]; then
+        live_candidate="$ifn"
+      fi
       net_release "$ifn"
     fi
 
@@ -917,6 +924,15 @@ net_test() {
 
     info "  $ifn: $res${ip4:+  ip=$ip4}${gw:+  gw=$gw}"
   done
+
+  # Keep exactly one DHCP route after all per-port diagnostics have finished.
+  if [[ -n "$live_candidate" ]]; then
+    if net_dhcp "$live_candidate"; then
+      PLATFORM_LEASE_IFACE="$live_candidate"
+    else
+      net_release "$live_candidate"
+    fi
+  fi
 
   local total="${#ifaces[@]}"
   local nolink_txt=""
@@ -966,15 +982,27 @@ platform_upload_run() {
   PLATFORM_UPLOAD_MSG="no network link"
   have python3 || { PLATFORM_UPLOAD_MSG="no python3 on this media"; return 1; }
 
-  info "Uploading this run's logs to the KLBurn platform (best-effort) ..."
-  net_link_up_all
+  if [[ -f "$dir/run_manifest.json" ]]; then
+    python3 -I "$KLB_ROOT/lib/platform_upload.py" --freeze --config "$PLATFORM_UPLOAD_CONF" \
+      --run-dir "$dir" >>"$MAIN_LOG" 2>&1 || { dbg "Could not freeze archive on local media"; return 1; }
+  fi
+  # Inventory mode queues on the USB for backfill without configuring any NIC.
+  if [[ "${KLB_SCOPE:-}" == info ]]; then
+    PLATFORM_UPLOAD_STATE="queued"
+    PLATFORM_UPLOAD_MSG=""
+    return 0
+  fi
+  dbg "Uploading this run's logs to the KLBurn platform (best-effort) ..."
+  net_link_up_all >/dev/null
   while read -r ifn; do
     [[ -n "$ifn" ]] || continue
     left=$(( deadline - SECONDS ))
     (( left > 5 )) || { PLATFORM_UPLOAD_MSG="timed out"; break; }
     net_iface_has_carrier "$ifn" || continue
+    PLATFORM_LEASE_IFACE="$ifn"
     if ! RAW_DIR=/tmp net_dhcp "$ifn"; then
       net_release "$ifn"
+      PLATFORM_LEASE_IFACE=""
       PLATFORM_UPLOAD_MSG="no DHCP address"
       continue
     fi
@@ -984,24 +1012,19 @@ platform_upload_run() {
              --version "${KLBURN_VERSION:-}" --seconds "$left" 2>>"$PLATFORM_UPLOAD_LOG")"
     rc=$?
     net_release "$ifn"
+    PLATFORM_LEASE_IFACE=""
     PLATFORM_UPLOAD_MSG="$(printf '%s' "$out" | tail -1 | tr -cd '[:print:]' | cut -c1-80)"
     if (( rc == 0 )); then
       PLATFORM_UPLOAD_STATE="done"
-      ok "Logs uploaded to the platform via $ifn (${PLATFORM_UPLOAD_MSG})"
+      dbg "Logs uploaded to the platform via $ifn (${PLATFORM_UPLOAD_MSG})"
       return 0
     fi
     dbg "platform upload via $ifn failed: $PLATFORM_UPLOAD_MSG"
   done < <(net_phys_ifaces)
 
-  warn "Logs NOT uploaded to the platform: ${PLATFORM_UPLOAD_MSG}. The USB copy is complete."
+  dbg "Logs NOT uploaded to the platform: ${PLATFORM_UPLOAD_MSG}. The USB copy is complete."
   return 1
 }
 
 # 收尾那一屏的一行。没开上传的盘什么都不印。
-platform_upload_line() {
-  case "$PLATFORM_UPLOAD_STATE" in
-    done)   printf '  Upload      : %suploaded to the KLBurn platform%s\n' "$C_GRN" "$C_RST" ;;
-    failed) printf '  Upload      : %sNOT uploaded (%s) - the USB copy is complete%s\n' \
-              "$C_YEL" "$PLATFORM_UPLOAD_MSG" "$C_RST" ;;
-  esac
-}
+platform_upload_line() { :; }

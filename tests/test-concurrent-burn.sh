@@ -238,7 +238,8 @@ mkdir -p "$TMP/fakebin"
 cat > "$TMP/fakebin/nvidia-smi" <<'EOS'
 #!/bin/sh
 i=0
-while [ "$i" -lt "${FAKE_CARDS:-1}" ]; do echo "$i"; i=$((i+1)); done
+while [ "$i" -lt "${FAKE_CARDS:-1}" ]; do printf '%s, 00000000:%02x:00.0\n' "$i" "$i"; i=$((i+1)); done
+exit "${FAKE_QUERY_RC:-0}"
 EOS
 chmod +x "$TMP/fakebin/nvidia-smi"
 PATH="$TMP/fakebin:$PATH"
@@ -263,6 +264,7 @@ seed_gpu() {
 }
 
 GPU_USABLE=1
+printf '0000:00:00.0\n' > "$RAW_DIR/gpu-smi-bdfs.txt"
 
 # ---- 掉卡：三条证据同时成立 ----
 seed_gpu 3 715 109
@@ -279,6 +281,17 @@ check "好机器（采样齐、进度一直涨、卡还在）-> PASS" "PASS" "$(
 # 顺带把 1.9.0 那条新判定钉住：满载读数要单独出一条结论，而且
 # **没设阈值时绝不能判 FAIL** —— 不同型号的卡满载频率差一倍是常态。
 check "满载运行状态要单独记一条（不能混进 stress_gpu 里）" "PASS" "$(st_of check_gpu_load)"
+
+# 完整运算和正常采样之后，单次驱动查询失败不能单独证明掉卡。
+for FAKE_QUERY_RC in 0 124; do
+  export FAKE_QUERY_RC
+  FAKE_CARDS=0
+  reset_results
+  gpu_stress 3600 >/dev/null
+  check "收尾查询不完整（rc=$FAKE_QUERY_RC）且无掉卡旁证 -> SKIP" "SKIP" "$(st_of stress_gpu)"
+done
+unset FAKE_QUERY_RC
+FAKE_CARDS=1
 
 # ---- 红线：认不出 gpu_burn 的日志格式时，不许升级成 FAIL ----
 #

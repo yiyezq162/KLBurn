@@ -1144,9 +1144,15 @@ check_virtual_dev() {
 fru_serial() {
   local f="${1:-}" v key
   [[ -f "$f" ]] || return 0
-  for key in "Product Serial" "Chassis Serial" "Board Serial"; do
+  local keys=("Product Serial" "Chassis Serial" "Board Serial")
+  [[ "${2:-}" != product ]] || keys=("Product Serial")
+  for key in "${keys[@]}"; do
     v="$(awk -F': ' -v K="$key" '
-           index($0, K) == 1 || index($0, " " K) > 0 {
+           /^FRU Device Description[[:space:]]*:/ {
+             label=tolower($0); gsub(/[_-]/, " ",label)
+             other = !(label ~ /builtin fru device|system fru|mainboard|motherboard|chassis fru/)
+           }
+           !other && (index($0, K) == 1 || index($0, " " K) > 0) {
              sub(/^[^:]*:[[:space:]]*/, ""); print; exit
            }' "$f" 2>/dev/null)"
     v="${v#"${v%%[![:space:]]*}"}"; v="${v%"${v##*[![:space:]]}"}"

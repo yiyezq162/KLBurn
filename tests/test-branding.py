@@ -25,6 +25,9 @@ class BrandingTests(unittest.TestCase):
             "report_title": "服务器出厂老化测试报告", "mem_report_title": "内存专用测试报告",
             "tagline": "Server Factory Burn-in Test", "custom": False,
             "logo": "", "logo_sha256": "",
+            "open_source_url": "https://github.com/yiyezq162/KLBurn",
+            "internal_attribution_tpl": "由 {display_name} 构建",
+            "internal_attribution_tpl_en": "Built by {display_name}",
         }
 
     def test_checkout_brand_and_provenance(self):

@@ -732,6 +732,40 @@ has "$R" "verdict v-FAIL"        "一条判定都没有时不许打 PASS"
 has "$R" "本报告无效"             "说明这一轮没跑成"
 has "$R" "这不是内存故障"          "并且说清楚不是硬件的问题"
 
+# 成对回归：clock_quality 为 synced / rtc / valid 时绝不显示时钟未校准告警；
+# 仅 invalid / clock_suspect=1 时显示。
+for cq in synced rtc valid; do
+  MRC="$TMP/run-mem-cq-$cq"; cp -r "$RD" "$MRC"
+  python3 - "$MRC/meta.json" "$cq" <<'PYEOF'
+import json, sys
+p, q = sys.argv[1], sys.argv[2]
+m = json.load(open(p, encoding="utf-8"))
+m["clock_quality"] = q
+m["clock_suspect"] = 0
+m["start_time"] = "2026-12-07 12:30:00"
+m["end_time"] = "2026-12-07 12:33:00"
+json.dump(m, open(p, "w", encoding="utf-8"), ensure_ascii=False)
+PYEOF
+  RMC="$TMP/mem-cq-$cq.html"
+  python3 "$GEN" --run-dir "$MRC" --out "$RMC" 2>/dev/null
+  has_no "$RMC" 'class="r1-rtc-note"'          "内存报告 clock_quality=$cq 不得显示抬头时钟告警"
+  has_no "$RMC" "主板时钟未校准，记录时间仅供参考" "内存报告 clock_quality=$cq 不得出现未校准文案"
+done
+MRINV="$TMP/run-mem-cq-invalid"; cp -r "$RD" "$MRINV"
+python3 - "$MRINV/meta.json" <<'PYEOF'
+import json, sys
+p = sys.argv[1]
+m = json.load(open(p, encoding="utf-8"))
+m["clock_quality"] = "invalid"
+m["clock_suspect"] = 1
+m["start_time"] = ""
+m["end_time"] = ""
+json.dump(m, open(p, "w", encoding="utf-8"), ensure_ascii=False)
+PYEOF
+RMINV="$TMP/mem-cq-invalid.html"
+python3 "$GEN" --run-dir "$MRINV" --out "$RMINV" 2>/dev/null
+has "$RMINV" 'class="r1-rtc-note"' "内存报告 clock_quality=invalid 必须显示抬头时钟告警"
+
 # ================================================================
 echo
 echo "=== 主流程只碰内存 ==="

@@ -37,6 +37,7 @@ source "$KLB_ROOT/lib/core.sh"
 #    就是在说一件它没做过的事（和"报告不许看起来像整机验收过了"同一条红线，
 #    只是搬到了屏幕上）。1.10.0 第一次出盘就是这样，看截图才发现的。
 BRAND_TAGLINE="Memory-Only Test"
+run_console "$0"
 source "$KLB_ROOT/lib/ui.sh"
 source "$KLB_ROOT/lib/storage.sh"
 # collect.sh：要的是 capture 之外的 check_memory_capacity / ecc_snapshot /
@@ -57,6 +58,7 @@ setterm -cursor on 2>/dev/null || true
 
 BURN_PID=""
 cleanup() {
+  run_stop_workers
   # 压测进程是本进程的子进程，真正干活的 stressapptest 是它的孙进程 ——
   # 只 kill 子进程的话孙进程会被 init 收养后继续跑（factory-test.sh 里
   # BURN_PIDS 那段同款问题），所以先 pkill -P 再 kill。
@@ -110,16 +112,17 @@ try_sync_clock_via_network || CLOCK_SYNCED=0
 
 # ---------------------------------------------------------------- 建立运行目录
 SERIAL="$(get_serial)"
-RUN_STAMP="$(date '+%Y%m%d_%H%M%S')"
+run_identity || { fail "Cannot create run identity"; exit 1; }
 # 用户指定的格式：日期_时间_内存容量_CPU_MEMSP（纯 ASCII，见 memcheck.sh）
 MACHINE_TAG="$(mem_run_tag "$RUN_STAMP")"
+if (( CLOCK_SUSPECT )); then MACHINE_TAG="$RUN_STAMP"; fi
 
 # 目录重名要避开，绝不覆盖。纽扣电池没电的机器每次开机 RTC 都回退到同一个
 # 时间点，连测两次会撞名 —— 整机盘上真实发生过，第二次把第一次整个盖掉了。
 RUN_DIR="$RESULT_ROOT/$MACHINE_TAG"
 if [[ -e "$RUN_DIR" ]]; then
   dup=2
-  while [[ -e "${RUN_DIR}_$(printf '%02d' "$dup")" ]] && (( dup < 100 )); do
+  while [[ -e "${RUN_DIR}_$(printf '%02d' "$dup")" ]]; do
     dup=$(( dup + 1 ))
   done
   MACHINE_TAG="${MACHINE_TAG}_$(printf '%02d' "$dup")"
@@ -131,6 +134,7 @@ RAW_DIR="$RUN_DIR/raw"
 REPORT_HTML="$RUN_DIR/${MACHINE_TAG}.html"
 mkdir -p "$RAW_DIR"
 log_attach "$RUN_DIR/klburn.log"
+run_begin mem || { fail "Cannot initialize run manifest"; exit 1; }
 
 if [[ -f /tmp/klburn-clocksync.log ]]; then
   mv /tmp/klburn-clocksync.log "$RAW_DIR/clock-sync.log" 2>/dev/null || true
@@ -144,25 +148,14 @@ info "Serial   : $SERIAL"
 info "Folder   : ...$(ascii_clean "$MACHINE_TAG")   (Chinese prefix shown correctly on Windows)"
 info "Burn-in  : $(fmt_dur "$MEM_BURN_SECONDS") (fixed, set at build time)"
 [[ -n "${PLATFORM_BUILD_ID:-}" ]] && \
-  info "Platform : private build ${PLATFORM_BUILD_ID:0:8} - this run's logs are uploaded at the end"
+  dbg "Platform : private build ${PLATFORM_BUILD_ID:0:8} - this run's logs are uploaded at the end"
 if [[ "${DATA_OK:-0}" != "1" ]]; then
   warn "Report will NOT survive power-off (no USB data partition)."
 fi
 
 # 时钟可信度。和整机盘同一条判据：测试时间比这张介质的构建时间还早，
 # 一定是 RTC 不准（只判"年份早于 2024"抓不到实际遇到的情况）。
-CLOCK_SUSPECT=0
-if [[ "$(date +%Y)" -lt 2024 ]]; then
-  CLOCK_SUSPECT=1
-  warn "System clock looks wrong ($(date)). Report timestamps may be off."
-else
-  build_epoch="$(date -d "${BUILD_DATE:-}" +%s 2>/dev/null || true)"
-  if [[ "$build_epoch" =~ ^[0-9]+$ ]] && (( $(date +%s) < build_epoch )); then
-    CLOCK_SUSPECT=1
-    warn "System clock ($(date '+%F %T')) is EARLIER than this media's build date."
-    warn "Fix the date/time in BIOS - report timestamps will be wrong."
-  fi
-fi
+if (( CLOCK_SUSPECT )); then warn "RTC predates this media. Test time is unknown."; fi
 
 # ---------------------------------------------------------------- 采集
 section "PHASE 1/3  MEMORY INVENTORY"
@@ -218,6 +211,7 @@ TEST_START_EPOCH="$(date +%s)"
 
 if (( MEM_ABORT == 0 )); then
   section "PHASE 2/3  MEMORY BURN-IN  ($(fmt_dur "$MEM_BURN_SECONDS"))"
+  run_state phase burn
   stress_init
   # 压测跑在子 shell 里，前台每 10 秒追加打印一行进度。
   # stress_mem 自己会算测试容量、处理 OOM、把数字抠出来判定 ——
@@ -234,6 +228,7 @@ TEST_ELAPSED=$(( $(date +%s) - TEST_START_EPOCH ))
 
 # ---------------------------------------------------------------- 复查
 if (( MEM_ABORT == 0 )); then
+  run_state phase verify
   section "PHASE 3/3  POST-TEST CHECK"
   collect_counters "post"
   capture -t 30 "dmesg-post.txt" dmesg -T
@@ -245,15 +240,16 @@ if (( MEM_ABORT == 0 )); then
 fi
 
 # ---------------------------------------------------------------- 元数据
-cat > "$RUN_DIR/meta.json" <<EOF
+run_state phase report
+cat > "$RUN_DIR/meta.json.tmp" <<EOF
 {
   "klburn_version": "${KLBURN_VERSION:-}",
   "klburn_edition": "mem",
   "git_commit":     "${GIT_COMMIT:-unknown}",
   "platform_build_id": "${PLATFORM_BUILD_ID:-}",
-  "company_name":   "${COMPANY_NAME:-}",
-  "report_title":   "${REPORT_TITLE:-内存专用测试报告}",
-  "product_name":   "${PRODUCT_NAME:-KLBurn-MEM}",
+  "company_name":   $(jq -Rn --arg text "${COMPANY_NAME:-}" '$text'),
+  "report_title":   $(jq -Rn --arg text "${REPORT_TITLE:-内存专用测试报告}" '$text'),
+  "product_name":   $(jq -Rn --arg text "${PRODUCT_NAME:-KLBurn-MEM}" '$text'),
   "base_os":        "${BASE_OS:-}",
   "build_date":     "${BUILD_DATE:-}",
   "serial":         "${SERIAL}",
@@ -270,12 +266,15 @@ cat > "$RUN_DIR/meta.json" <<EOF
   "clock_source":   "${CLOCK_SOURCE:-rtc}"
 }
 EOF
+mv "$RUN_DIR/meta.json.tmp" "$RUN_DIR/meta.json"
+run_state meta "${OPEN_SOURCE_URL:-https://github.com/yiyezq162/KLBurn}" \
+  "${INTERNAL_ATTRIBUTION_TPL:-}" "${INTERNAL_ATTRIBUTION:-}" "${INTERNAL_ATTRIBUTION_EN:-}"
 
 # ---------------------------------------------------------------- 出报告
 section "GENERATING REPORT"
 if python3 "$KLB_ROOT/report/generate_mem_report.py" \
-     --run-dir "$RUN_DIR" --out "$REPORT_HTML" 2>&1 | tee -a "$MAIN_LOG"; then
-  ok "Report written"
+     --run-dir "$RUN_DIR" --out "$REPORT_HTML" >>"$MAIN_LOG" 2>&1; then
+  dbg "Report written"
 else
   fail "Report generator failed - raw data is still in the run folder"
 fi
@@ -300,10 +299,14 @@ if [[ -f "$REPORT_HTML" ]] && have weasyprint; then
   fi
 fi
 
+run_stop_workers telemetry
+run_state finish
 sync
 
 # 平台私有构建：报告落到 U 盘之后，把本轮目录传回平台一份（见 lib/network.sh）。
 platform_upload_run "$RUN_DIR" || true
+run_stop_workers
+run_state publish
 
 # ---------------------------------------------------------------- 总结
 #
@@ -333,13 +336,12 @@ printf '  Serial      : %s\n' "$SERIAL"
 printf '  Modules     : %s installed\n' "$(mem_dimm_count)"
 printf '  Burn-in     : %s\n' "$(fmt_dur "$TEST_ELAPSED")"
 printf '  Folder      : %s\n' "$(ascii_clean "$MACHINE_TAG")"
-printf '  Files       : .html  .pdf  .csv   (+ raw\\ )\n'
+report_saved_line "$REPORT_HTML"
 if [[ "${DATA_OK:-0}" == "1" ]]; then
   printf '  Storage     : %sUSB stick, folder  out\\  - safe to power off%s\n' "$C_GRN" "$C_RST"
 else
   printf '  Storage     : %s/tmp ONLY - COPY IT OUT BEFORE POWER OFF%s\n' "$C_RED$C_BLD" "$C_RST"
 fi
-platform_upload_line
 hr
 printf '\n'
 printf '  Per-item results:\n'

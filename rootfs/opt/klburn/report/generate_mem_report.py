@@ -30,6 +30,16 @@ import re
 import sys
 from collections import OrderedDict
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from customer_export import (  # noqa: E402
+    build_customer_payload,
+    embed_customer_json_script,
+    parse_size_bytes,
+    write_customer_json,
+)
+from qr_svg import qr_svg  # noqa: E402
+from report_i18n import R1_CSS, is_clock_invalid, normalize_lang, translate_key, translate_val  # noqa: E402
+
 
 # ============================================================ 小工具
 
@@ -89,7 +99,7 @@ BOGUS = {
     "unknown", "n/a", "na", "no dimm", "not present", "empty", "o.e.m.",
     "system manufacturer", "system product name", "system serial number",
     "0123456789", "<bad index>", "<out of spec>", "-", "--",
-    "tbd by oem", "not applicable",
+    "tbd by oem", "not applicable", "/psn/",
 }
 _BOGUS_PREFIX = "to be filled"
 
@@ -405,11 +415,16 @@ class Data(object):
         self.run_dir = run_dir
         self.raw = os.path.join(run_dir, "raw")
         self.meta = read_json(os.path.join(run_dir, "meta.json"))
+        self.manifest = read_json(os.path.join(run_dir, "run_manifest.json"))
         self.results = read_jsonl(os.path.join(run_dir, "results.jsonl"))
         self.metrics = read_jsonl(os.path.join(run_dir, "metrics.jsonl"))
         self.dmi_mem = parse_dmi(read_text(os.path.join(self.raw, "dmidecode-memory.txt")))
         self.dmi_sys = parse_dmi(read_text(os.path.join(self.raw, "dmidecode-system.txt")))
         self.dmi_cpu = parse_dmi(read_text(os.path.join(self.raw, "dmidecode-cpu.txt")))
+
+    def share_url(self):
+        url = str(self.meta.get("share_url") or self.manifest.get("share_url") or "").strip()
+        return url if url.startswith(("https://", "http://")) else ""
 
     # ---------- SPD 原片 ----------
     #
@@ -628,108 +643,54 @@ class Data(object):
 
 # ============================================================ 渲染
 
-CSS = """
-:root{--fg:#1a1d21;--muted:#6b7280;--line:#e2e5ea;--bg:#fff;--panel:#f7f8fa;
---pass:#1a7f37;--fail:#c1121f;--warn:#b45309;--skip:#6b7280;--accent:#2f6fd0}
-*{box-sizing:border-box}
-body{margin:0;padding:0 0 60px;background:var(--bg);color:var(--fg);
-font-family:"Microsoft YaHei","PingFang SC","Hiragino Sans GB",-apple-system,"Segoe UI",sans-serif;
-font-size:14px;line-height:1.6}
-.wrap{max-width:1080px;margin:0 auto;padding:0 20px}
-header{border-bottom:3px solid var(--accent);padding:26px 0 18px;margin-bottom:8px}
-.company{font-size:20px;font-weight:700;letter-spacing:.5px}
-.logo{max-height:52px;margin-bottom:10px}
-h1{font-size:26px;margin:6px 0 2px}
-h2{font-size:19px;margin:34px 0 12px;padding-left:11px;border-left:5px solid var(--accent)}
-h3{font-size:15px;margin:22px 0 8px;color:#333}
-.sub{color:var(--muted);font-size:13px}
-.kv{display:grid;grid-template-columns:repeat(auto-fill,minmax(310px,1fr));gap:2px 26px;margin:10px 0}
-.kv div{display:flex;gap:8px;padding:5px 0;border-bottom:1px dotted var(--line)}
-.kv b{min-width:96px;color:var(--muted);font-weight:400}
-table{border-collapse:collapse;width:100%;margin:10px 0;font-size:13px}
-th,td{border:1px solid var(--line);padding:7px 10px;text-align:left;vertical-align:top}
-th{background:var(--panel);font-weight:600;white-space:nowrap}
-.tablewrap{overflow-x:auto}
-.sn{font-family:Consolas,Monaco,monospace;font-size:12.5px}
-tr.dup td{background:#fdeaea}
-td.dupcell{color:var(--fail);font-weight:700}
-.duptag{display:inline-block;margin-left:8px;padding:1px 7px;border-radius:3px;
-background:var(--fail);color:#fff;font-size:11px;font-weight:700;
-font-family:"Microsoft YaHei","PingFang SC",sans-serif;letter-spacing:.5px}
-.verdict{display:inline-block;padding:12px 34px;border-radius:8px;font-size:34px;
-font-weight:800;letter-spacing:4px;color:#fff}
-.v-PASS{background:var(--pass)}.v-FAIL{background:var(--fail)}
-.badge{display:inline-block;min-width:52px;text-align:center;padding:2px 10px;
-border-radius:4px;color:#fff;font-weight:700;font-size:12px;letter-spacing:1px}
-.b-PASS{background:var(--pass)}.b-FAIL{background:var(--fail)}
-.b-WARN{background:var(--warn)}.b-SKIP{background:var(--skip)}
-.result-row{display:flex;gap:14px;align-items:flex-start;padding:11px 13px;
-border:1px solid var(--line);border-left-width:5px;border-radius:5px;margin-bottom:8px;background:var(--panel)}
-.r-PASS{border-left-color:var(--pass)}.r-FAIL{border-left-color:var(--fail)}
-.r-WARN{border-left-color:var(--warn)}.r-SKIP{border-left-color:var(--skip)}
-.result-row .rn{font-weight:700;min-width:150px}
-.result-row .rd{flex:1;color:#333}
-.muted{color:var(--muted)}
-.notice{padding:11px 14px;border-radius:5px;margin:12px 0;border:1px solid}
-.notice-warn{background:#fff8e6;border-color:#f0c96b;color:#7a5200}
-.notice-info{background:#eef4fd;border-color:#b9d0f0;color:#1f4d8f}
-footer{margin-top:44px;padding-top:14px;border-top:1px solid var(--line);
-color:var(--muted);font-size:12px}
-@media screen and (max-width:640px){
-  .result-row{display:block}
-  .result-row .rn{display:inline;min-width:0;margin-left:8px}
-  .result-row .rd{display:block;margin-top:8px;overflow-wrap:anywhere}
-  .kv{grid-template-columns:minmax(0,1fr)}
-}
-@page{size:A4;margin:14mm 12mm}
-@media print{
-  body{font-size:11pt}
-  thead{display:table-header-group}
-  tr,.result-row{break-inside:avoid;page-break-inside:avoid}
-  h2{break-after:avoid;page-break-after:avoid}
-  .result-row{display:block}
-  .result-row .rn{display:inline-block;min-width:0;margin-right:8px}
-  .result-row .rd{display:block;margin-top:5px}
-  .badge{margin-right:8px}
-  .kv div{display:block}
-  .kv b{display:inline-block}
-  .tablewrap{overflow:visible}
-}
-"""
+CSS = R1_CSS
 
 
-def table(rows, empty_note, dup_serials=frozenset()):
+def table(rows, empty_note, dup_serials=frozenset(), lang="zh"):
     if not rows:
         return '<p class="muted">%s</p>' % E(empty_note)
     cols = list(rows[0].keys())
     out = ['<div class="tablewrap"><table><thead><tr>']
-    out += ["<th>%s</th>" % E(c) for c in cols]
+    out += ["<th>%s</th>" % E(translate_key(c, lang)) for c in cols]
     out.append("</tr></thead><tbody>")
     for r in rows:
-        # 序列号重复的那几行整行标红。这是这份报告最该让人一眼看到的东西：
-        # 序列号是厂商唯一分配的，两条正品撞不到一起。
         dup = r.get("序列号") in dup_serials
         out.append('<tr class="dup">' if dup else "<tr>")
         for c in cols:
-            # 序列号和型号用等宽字体：这两列是拿来逐字核对的，
-            # 比例字体下 O 和 0、I 和 1 分不清。
             cls = "sn" if c in ("序列号", "型号") else ""
-            val = E(r.get(c))
+            val = E(translate_val(r.get(c), lang))
             if dup and c == "序列号":
                 cls = (cls + " dupcell").strip()
-                val += '<span class="duptag">与其它内存条重复</span>'
+                tag_txt = "DUPLICATE SERIAL" if lang == "en" else "与其它内存条重复"
+                val += '<span class="duptag">%s</span>' % tag_txt
             out.append("<td%s>%s</td>" % ((' class="%s"' % cls) if cls else "", val))
         out.append("</tr>")
     out.append("</tbody></table></div>")
     return "".join(out)
 
 
-def kv_block(d):
+def kv_block(d, lang="zh"):
     return '<div class="kv">%s</div>' % "".join(
-        '<div><b>%s</b><span>%s</span></div>' % (E(k), E(v)) for k, v in d.items())
+        '<div><b>%s</b><span>%s</span></div>'
+        % (E(translate_key(k, lang)), E(translate_val(v, lang)))
+        for k, v in d.items()
+    )
 
 
-def build_html(data):
+def build_customer_report(data, overall, no_results):
+    devices = []
+    for dm in data.dimms():
+        model = dm.get("型号") or dm.get("类型") or "Memory"
+        cap = parse_size_bytes(dm.get("容量"))
+        devices.append({"kind": "memory", "model": model, "count": 1, "capacity_bytes": cap})
+    verdict = "INVALID" if no_results else overall
+    checks = [{"component": "memory", "status": r.get("status")} for r in data.results]
+    return build_customer_payload("mem", "mem", verdict, devices, checks)
+
+
+def build_html(data, lang="zh", return_customer=False):
+    lang = normalize_lang(lang)
+    en = (lang == "en")
     meta = data.meta
     results = data.results
     dimms = data.dimms()
@@ -740,19 +701,18 @@ def build_html(data):
     n_warn = statuses.count("WARN")
     n_skip = statuses.count("SKIP")
 
-    # 一条判定都没有 != 全都通过。整机盘上是同一条规矩：
-    # 判不出来就得说判不出来，绝不打绿色大字。
     no_results = len(results) == 0
     overall = "FAIL" if (no_results or n_fail > 0) else "PASS"
-    # 「本轮作废」和「这条内存坏了」是两回事，措辞完全不同，所以要分开认。
     run_invalid = no_results or any(r.get("id") == "mem_no_data" for r in results)
 
-    serial = meta.get("serial") or "UNKNOWN"
+    customer_payload = build_customer_report(data, overall, no_results)
+
+    serial = clean(meta.get("serial")) or "UNKNOWN"
 
     H = []
     A = H.append
 
-    # ---------------- 抬头 ----------------
+    # ---------------- 抬头 (TRUE R1 Obsidian Slate Hero + Integrated Verdict & QR) ----------------
     logo_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logo.png")
     logo_html = ""
     if os.path.exists(logo_path):
@@ -763,35 +723,106 @@ def build_html(data):
         except OSError:
             pass
 
-    A('<div class="wrap"><header>')
+    clock_invalid = is_clock_invalid(meta, data.manifest)
+    if clock_invalid and not meta.get("start_time"):
+        time_disp = "Clock Unsynced (Undated)" if en else "时钟未校准（无有效时间）"
+    else:
+        time_disp = "%s ~ %s" % (E(meta.get("start_time")), E(meta.get("end_time")))
+
+    share = data.share_url()
+    qr_card_html = ""
+    if share:
+        try:
+            svg = qr_svg(share, px=64, border=2)
+            qtitle = "Online Report (Scan QR)" if en else "在线报告（扫码查看）"
+            qr_card_html = (
+                '<div class="r1-qr-card">'
+                '<div class="qr-box">%s</div>'
+                '<div class="r1-qr-meta">'
+                '<div class="r1-qr-title">%s</div>'
+                '<div class="r1-share-pill"><code>%s</code></div>'
+                '</div></div>' % (svg, E(qtitle), E(share))
+            )
+        except ValueError:
+            qr_card_html = ""
+
+    v_sub = (
+        ("Memory Checks Passed" if en else "内存检测通过")
+        if overall == "PASS" else
+        (("Run Invalid" if en else "本轮测试无效") if run_invalid else ("Memory Checks Failed" if en else "内存存在未通过项"))
+    )
+
+    A('<div class="wrap"><header class="r1-header"><div class="r1-hero-row"><div class="r1-hero-main">')
     A(logo_html)
-    A('<div class="company">%s</div>' % E(meta.get("company_name")))
-    # 抬头和标题都取自构建时钉进这张介质的配置，不写死在代码里。
-    A("<h1>%s</h1>" % E(meta.get("report_title") or "内存专用测试报告"))
-    head_bits = ["整机序列号 <b>%s</b>" % E(serial),
-                 "测试时间 %s ~ %s" % (E(meta.get("start_time")), E(meta.get("end_time")))]
+    A('<div class="r1-eyebrow">')
+    A('<span class="r1-scope-pill">%s</span>' % ("Scope: Dedicated Memory Test" if en else "测试范围：内存专用测试"))
+    ver_html = ("Report Version <b>%s</b>" if en else "报告版本 <b>%s</b>") % E(meta.get("klburn_version"))
+    A('<span class="company">%s · %s</span>' % (E(meta.get("company_name")), ver_html))
+    A("</div>")
+    default_title = "Dedicated Memory Test Report" if en else "内存专用测试报告"
+    raw_title = meta.get("report_title")
+    A("<h1>%s</h1>" % E(default_title if (en and raw_title in (None, "", "内存专用测试报告", "检测报告")) else (raw_title or default_title)))
     d = fmt_dur(meta.get("elapsed_secs"))
-    if d:
-        head_bits.append("本轮耗时 %s" % E(d))
-    A('<div class="sub">%s</div>' % " ｜ ".join(head_bits))
+    if en:
+        head_bits = ["<span>Serial <b>%s</b></span>" % E(serial), "<span>Window <b>%s</b></span>" % time_disp]
+        if d:
+            head_bits.append("<span>Elapsed <b>%s</b></span>" % E(d))
+    else:
+        head_bits = ["<span>整机序列号：<b>%s</b></span>" % E(serial), "<span>测试时间：<b>%s</b></span>" % time_disp]
+        if d:
+            head_bits.append("<span>本轮耗时：<b>%s</b></span>" % E(d))
+    A('<div class="sub">%s</div>' % "".join(head_bits))
+    A("</div>")
+
+    A('<div class="r1-hero-cards">')
+    A('<div class="verdict v-%s"><div class="verdict-main">%s</div><div class="verdict-sub">%s</div></div>'
+      % (overall, overall, E(v_sub)))
+    if qr_card_html:
+        A(qr_card_html)
+    A("</div></div>")
+
+    if clock_invalid:
+        rtc_msg = ("Motherboard clock unsynced; recorded timestamps are for reference only."
+                   if en else "主板时钟未校准，记录时间仅供参考")
+        A('<div class="r1-rtc-note">%s</div>' % E(rtc_msg))
     A("</header>")
 
-    # ---------------- 总结论 ----------------
-    A('<div style="margin:18px 0 8px"><span class="verdict v-%s">%s</span>' % (overall, overall))
-    A('<span style="margin-left:18px" class="sub">'
-      "通过 %d 项 ｜ 失败 %d 项 ｜ 告警 %d 项 ｜ 跳过 %d 项</span></div>"
-      % (n_pass, n_fail, n_warn, n_skip))
+    # ---------------- 结论摘要条 + 4-Tile 内存 KPI ----------------
+    installed_k = data.installed_gb_text() or "—"
+    visible_k = data.visible_gb_text() or "—"
+    if en:
+        counts_html = "PASS %d | FAIL %d | WARN %d | SKIP %d" % (n_pass, n_fail, n_warn, n_skip)
+        A('<div class="r1-summary-strip"><div><b>Summary: </b>Dedicated memory inventory, serial dedup, stress test and ECC check completed.</div>'
+          '<div class="r1-summary-counts">%s</div></div>' % counts_html)
+    else:
+        counts_html = "通过 %d 项 ｜ 失败 %d 项 ｜ 告警 %d 项 ｜ 跳过 %d 项" % (n_pass, n_fail, n_warn, n_skip)
+        A('<div class="r1-summary-strip"><div><b>结论说明：</b>本轮已完成逐条内存登记、序列号查重、压力测试与 ECC 复查（未测试其他整机部件）。</div>'
+          '<div class="r1-summary-counts">%s</div></div>' % counts_html)
 
-    # ⚠️⚠️ 这一句**必须紧贴结论，不许挪到下面任何一节里**。
-    #
-    # 这份报告只测了内存。一个孤零零的绿色 PASS，读报告的人会当成
-    # "这台机器整机验收通过" —— 而处理器、硬盘、网卡这些本轮一项都没测。
-    # 把"没测"包装成"通过"，比不做这个功能还糟。
-    # tests/test-mem-edition.sh 有一条断言钉着这句话必须在。
-    A('<div class="notice notice-info"><b>本报告仅针对内存。</b>'
-      "本轮对本机安装的每一条内存做了信息登记与压力测试，并核对了压测前后的"
-      "内存错误计数。<b>本机的处理器、硬盘、网卡、显卡等其它部件本轮均未测试，"
-      "本报告不能作为整机验收依据。</b></div>")
+    mem_kpis = [
+        ("Installed Memory" if en else "装机总容量", installed_k, ("OS Visible %s" % visible_k) if en else ("系统识别 %s" % visible_k)),
+        ("DIMM Modules" if en else "内存模组数", ("%d DIMM(s)" % len(dimms)) if en else ("%d 条" % len(dimms)),
+         (clean(dimms[0].get("类型")) or "—") if dimms else "—"),
+        ("Stress Window" if en else "压测耗时", d or "—", ("Memory Dedicated" if en else "内存专项压测")),
+        ("Verdict" if en else "整机内存判定", overall, v_sub),
+    ]
+    A('<div class="r1-kpi-grid">')
+    for klbl, kval, ksub in mem_kpis:
+        A('<div class="r1-kpi-card"><div class="r1-kpi-label">%s</div>'
+          '<div class="r1-kpi-val">%s</div><div class="r1-kpi-sub">%s</div></div>'
+          % (E(klbl), E(kval), E(ksub)))
+    A("</div>")
+
+    A('<div class="r1-body">')
+    if en:
+        A('<div class="notice notice-info"><b>This report covers memory only.</b> '
+          "All installed DIMMs were inventoried and stress-tested. "
+          "<b>CPU, disks, network, and GPUs were not tested; this report is not a full-server acceptance pass.</b></div>")
+    else:
+        A('<div class="notice notice-info"><b>本报告仅针对内存。</b>'
+          "本轮对本机安装的每一条内存做了信息登记与压力测试，并核对了压测前后的"
+          "内存错误计数。<b>本机的处理器、硬盘、网卡、显卡等其它部件本轮均未测试，"
+          "本报告不能作为整机验收依据。</b></div>")
 
     if run_invalid:
         # 措辞只说"这次没跑成"，不说机器有问题 —— 两码事。
@@ -802,29 +833,42 @@ def build_html(data):
           "请查看下方标红的测试项详情，并按序列号定位到具体的内存条。</div>")
 
     # ---------------- 一、平台信息 ----------------
-    A("<h2>一、平台信息</h2>")
-    A('<p class="sub">仅用于说明这份内存清单来自哪一台机器，本轮未对以下部件做任何测试。</p>')
-    A(kv_block(data.platform()))
+    A("<h2>%s</h2>" % ("1. Platform Information" if en else "一、平台信息"))
+    A('<p class="sub">%s</p>' % (
+        "Platform identification only; no non-memory components were tested on this run."
+        if en else "仅用于说明这份内存清单来自哪一台机器，本轮未对以下部件做任何测试。"
+    ))
+    A(kv_block(data.platform(), lang=lang))
 
     # ---------------- 二、内存明细 ----------------
-    A("<h2>二、内存明细</h2>")
+    A("<h2>%s</h2>" % ("2. Memory Module Inventory" if en else "二、内存明细"))
     installed = data.installed_gb_text()
     visible = data.visible_gb_text()
-    summary = ["本机共装有 <b>%d</b> 条内存" % len(dimms)]
-    if installed:
-        summary.append("合计 <b>%s</b>" % E(installed))
-    if visible:
-        summary.append("系统实际识别 <b>%s</b>" % E(visible))
-    A("<p>%s。</p>" % "，".join(summary))
+    if en:
+        summary = ["%d memory module(s) installed" % len(dimms)]
+        if installed:
+            summary.append("total <b>%s</b>" % E(installed))
+        if visible:
+            summary.append("OS visible <b>%s</b>" % E(visible))
+        A("<p>%s.</p>" % ", ".join(summary))
+    else:
+        summary = ["本机共装有 <b>%d</b> 条内存" % len(dimms)]
+        if installed:
+            summary.append("合计 <b>%s</b>" % E(installed))
+        if visible:
+            summary.append("系统实际识别 <b>%s</b>" % E(visible))
+        A("<p>%s。</p>" % "，".join(summary))
     dups = data.dup_serials()
-    # ⚠️ 这一句要在表格**前面**：读者是先看到警告再看表，不是先看完一屏
-    #    数字再回过头来找哪里不对。
     if dups:
-        A('<div class="notice notice-warn"><b>下表中标红的内存条，序列号互相重复。</b>'
-          "内存条的序列号写在条子自身的存储芯片里，由厂商唯一分配，"
-          "<b>两条正品内存不可能出现相同的序列号</b>。"
-          "出现重复说明这些内存条的出厂信息被改写过，属于翻新或假冒产品。</div>")
-    A(table(dimms, "未能从主板 BIOS 读取到任何一条内存的明细信息。", dups))
+        if en:
+            A('<div class="notice notice-warn"><b>Highlighted modules share duplicate serial numbers.</b> '
+              "Genuine DIMMs carry unique manufacturer serial numbers; duplicates indicate altered or counterfeit modules.</div>")
+        else:
+            A('<div class="notice notice-warn"><b>下表中标红的内存条，序列号互相重复。</b>'
+              "内存条的序列号写在条子自身的存储芯片里，由厂商唯一分配，"
+              "<b>两条正品内存不可能出现相同的序列号</b>。"
+              "出现重复说明这些内存条的出厂信息被改写过，属于翻新或假冒产品。</div>")
+    A(table(dimms, "No memory module details read from BIOS." if en else "未能从主板 BIOS 读取到任何一条内存的明细信息。", dups, lang=lang))
     # 序列号读不到的那几条，同样要在表旁边说一句 —— 光看一格 — 看不出轻重，
     # 而这一项是有单独结论的（见下方测试结果那一节）。
     n_nosn = sum(1 for r in dimms if not r.get("序列号"))
@@ -890,73 +934,100 @@ def build_html(data):
           "「厂商追溯记录」一列。</p>")
 
     # ---------------- 三、压力测试 ----------------
-    #
-    # 单独一节，回答"有没有真的压、压了什么、压了多久、压了多少容量"。
-    # 数字全部来自压测函数自己记的 metrics，这里一个都不硬编码。
-    A("<h2>三、压力测试</h2>")
+    A("<h2>%s</h2>" % ("3. Memory Stress Test" if en else "三、压力测试"))
     burn_row, burn_kv = data.stress()
-    A(kv_block(burn_kv))
+    A(kv_block(burn_kv, lang=lang))
     if burn_row is None:
-        A('<div class="notice notice-warn">本轮<b>没有</b>对内存做压力测试，'
-          "上方的内存明细仅为信息登记。<b>本报告不能用于判断这些内存能否正常工作。</b></div>")
+        if en:
+            A('<div class="notice notice-warn"><b>No memory stress test was executed on this run.</b> '
+              "The module table above is inventory only and cannot verify memory stability.</div>")
+        else:
+            A('<div class="notice notice-warn">本轮<b>没有</b>对内存做压力测试，'
+              "上方的内存明细仅为信息登记。<b>本报告不能用于判断这些内存能否正常工作。</b></div>")
     else:
-        A('<p class="sub">压力测试只能覆盖操作系统识别到的这部分内存；'
-          "被固件保留的那一小部分不在覆盖范围内。</p>")
+        if en:
+            A('<p class="sub">Memory stress covers OS-visible RAM; firmware-reserved regions are excluded.</p>')
+        else:
+            A('<p class="sub">压力测试只能覆盖操作系统识别到的这部分内存；'
+              "被固件保留的那一小部分不在覆盖范围内。</p>")
 
     # ---------------- 四、测试结果 ----------------
-    A("<h2>四、测试结果</h2>")
+    A("<h2>%s</h2>" % ("4. Test Results" if en else "四、测试结果"))
     if not results:
-        A('<p class="muted">本次运行没有产生任何判定结果。</p>')
-    for r in results:
-        st = r.get("status", "SKIP")
-        A('<div class="result-row r-%s"><span class="badge b-%s">%s</span>'
-          '<span class="rn">%s</span><span class="rd">%s</span></div>'
-          % (st, st, E(st), E(r.get("name")), E_rich(r.get("detail"))))
+        A('<p class="muted">%s</p>' % ("No check results were recorded." if en else "本次运行没有产生任何判定结果。"))
+    else:
+        A('<div class="tablewrap"><table class="check-table"><thead><tr>'
+          '<th>%s</th><th>%s</th><th>%s</th></tr></thead><tbody>'
+          % ("Check Item" if en else "检测项目", "Status" if en else "状态", "Basis & Measured Detail" if en else "判定依据与实测说明"))
+        for r in results:
+            st = r.get("status", "SKIP")
+            A('<tr class="result-row r-%s">'
+              '<td class="ck-name">%s</td>'
+              '<td class="ck-st"><span class="badge b-%s">%s</span></td>'
+              '<td class="ck-detail">%s</td></tr>'
+              % (st, E(r.get("name")), st, E(st), E_rich(r.get("detail"))))
+        A("</tbody></table></div>")
 
-    A('<p class="sub">判定说明：PASS 通过；FAIL 未通过；'
-      "WARN 有需要确认的地方，但不影响使用；SKIP 本机不具备该项检测条件，"
-      "不影响结论。</p>")
+    if en:
+        A('<p class="sub">Legend: PASS passed; FAIL failed; WARN advisory only; SKIP not applicable on this host.</p>')
+    else:
+        A('<p class="sub">判定说明：PASS 通过；FAIL 未通过；'
+          "WARN 有需要确认的地方，但不影响使用；SKIP 本机不具备该项检测条件，"
+          "不影响结论。</p>")
 
     # ---------------- 页脚 ----------------
-    #
-    # ⚠️ 页脚只写"这份报告是谁、什么时候、用哪一版介质出的"。
-    #    源码版本、构建目录、盘里带了哪些程序一律不出现（那是内部实现）。
+    open_src = meta.get("open_source_url") or "https://github.com/yiyezq162/KLBurn"
+    ver = E(meta.get("klburn_version") or "2.0.0")
+    attrib = (meta.get("internal_attribution_en") or meta.get("internal_attribution") or "") if en else (meta.get("internal_attribution") or "")
+    if not attrib and clean(meta.get("display_name")):
+        attrib = ("Built by %s" if en else "由 %s 构建") % clean(meta.get("display_name"))
     A("<footer>")
-    A("%s ｜ 报告版本 %s ｜ 报告生成于 %s"
-      % (E(meta.get("company_name")), E(meta.get("klburn_version")), E(meta.get("end_time"))))
-    if meta.get("clock_suspect"):
-        A("<br>注意：本机主板时钟可能不准确，报告中的时间仅供参考。")
-    A("</footer></div>")
+    if en:
+        right_txt = ("%s · Report Version %s" % (E(attrib), ver)) if attrib else ("Report Version %s" % ver)
+        A('<div class="footer-row"><span>Open Source: <code>%s</code></span><span>%s</span></div>'
+          % (E(open_src), right_txt))
+        if meta.get("clock_suspect") or clock_invalid:
+            A("<div>Note: Motherboard clock unsynced; recorded timestamps are for reference only.</div>")
+    else:
+        right_txt = ("%s · 报告版本 %s" % (E(attrib), ver)) if attrib else ("报告版本 %s" % ver)
+        A('<div class="footer-row"><span>项目开源地址：<code>%s</code></span><span>%s</span></div>'
+          % (E(open_src), right_txt))
+        if meta.get("clock_suspect") or clock_invalid:
+            A("<div>注意：主板时钟未校准，记录时间仅供参考。</div>")
+    A("</footer></div></div>")
+    A(embed_customer_json_script(customer_payload))
 
-    title = "%s %s" % (meta.get("company_name") or "", meta.get("report_title") or "内存专用测试报告")
-    return ("<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
-            "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-            "<title>%s</title><style>%s</style></head><body>%s</body></html>"
-            % (E(title.strip()), CSS, "".join(H)))
+    html_lang = "en" if en else "zh-CN"
+    title = "%s %s" % (meta.get("company_name") or "", meta.get("report_title") or ("Dedicated Memory Test Report" if en else "内存专用测试报告"))
+    doc = ('<!DOCTYPE html><html lang="%s"><head><meta charset="utf-8">'
+           '<meta name="viewport" content="width=device-width,initial-scale=1">'
+           "<title>%s</title><style>%s</style></head><body>%s</body></html>"
+           % (html_lang, E(title.strip()), CSS, "".join(H)))
+    if return_customer:
+        return doc, customer_payload
+    return doc
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--run-dir", required=True)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--lang", default=None, choices=("zh", "en"))
     args = ap.parse_args()
 
     if not os.path.isdir(args.run_dir):
-        sys.stderr.write("run-dir 不存在: %s\n" % args.run_dir)
+        sys.stderr.write("run-dir does not exist: %s\n" % args.run_dir)
         return 1
 
     data = Data(args.run_dir)
-    htm = build_html(data)
+    lang = normalize_lang(args.lang or data.meta.get("lang") or os.environ.get("KLBURN_REPORT_LANG") or "zh")
+    htm, customer_payload = build_html(data, lang=lang, return_customer=True)
     with open(args.out, "w", encoding="utf-8") as f:
         f.write(htm)
-    # ⚠️ **这一行是打在现场那块屏幕上的，只能是 ASCII。**
-    #    Linux 文本控制台显示不了中文 —— 第一版这里写的是中文，
-    #    QEMU 截图上就是一行 ◆◆◆（断言全绿，看图才发现的）。
-    #    整机盘那份生成器一直是英文的，这里跟它保持一致。
-    #
-    # ⚠️ 也**不要把报告路径打出来**：内存盘的目录名带中文前缀，
-    #    打出来照样是 ◆◆◆。memtest.sh 紧接着会用 ascii_clean 打一次目录名，
-    #    那一份是能看的。
+    try:
+        write_customer_json(args.run_dir, customer_payload)
+    except OSError as e:
+        sys.stderr.write("Warning: failed to write customer_report.json: %s\n" % e)
     sys.stderr.write("Report written (%.1f KB)\n" % (len(htm.encode("utf-8")) / 1024.0))
     return 0
 

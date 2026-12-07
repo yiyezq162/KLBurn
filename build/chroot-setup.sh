@@ -44,7 +44,7 @@ if [[ "${KLBURN_EDITION:-full}" == "mem" ]]; then
   # 源镜像本来就带有部分整机工具，只是不安装仍会留下它们。
   # 仅清除配置中明确列出的整机专属包，保留共享包与全部内核驱动。
   REMOVE_PKGS=()
-  MEM_PKGS=( "${PKGS_MEM[@]}" "${PKGS_NET[@]}" "${PKGS_REPORT[@]}" "${PKGS_PLATFORM[@]}" )
+  MEM_PKGS=( "${PKGS_MEM[@]}" "${PKGS_NET[@]}" "${PKGS_REPORT[@]}" "${PKGS_PLATFORM[@]}" "${PKGS_DISK_CONSOLE[@]}" )
   for pkg in "${PKGS[@]}"; do
     keep=0
     for mem_pkg in "${MEM_PKGS[@]}"; do
@@ -83,10 +83,8 @@ verify_tools() {
   done
   # 平台私有构建把本轮日志走 HTTPS 传回平台，没有根证书就一次都连不上。
   [[ -s /etc/ssl/certs/ca-certificates.crt ]] || missing+=(ca-certificates.crt)
-  if [[ "${KLBURN_EDITION:-full}" == "full" ]]; then
-    command -v fbterm >/dev/null 2>&1 || missing+=(fbterm)
-    [[ -r /usr/share/fonts/truetype/wqy/wqy-microhei.ttc ]] || missing+=(wqy-microhei.ttc)
-  fi
+  command -v fbterm >/dev/null || missing+=(fbterm)
+  [[ "$(fc-match -f '%{family}' 'Noto Sans Mono CJK SC')" == *'Noto Sans Mono CJK SC'* ]] || missing+=(fonts-noto-cjk)
   if ((${#missing[@]})); then
     fail "$when：以下工具不存在: ${missing[*]}"
   fi
@@ -304,6 +302,7 @@ say "klburn.service 已设为开机自启（ExecStart=$KLB_MAIN）"
 
 # 构建期常量写进配置文件，运行时脚本读它。
 # 抬头（公司名 / 报告标题 / 产品名）就是在这里钉死进盘里的 —— 现场不会再问任何人。
+case "$KLBURN_LANG" in en|zh) ;; *) fail "KLBURN_LANG 必须是 en 或 zh";; esac
 cat > /opt/klburn/klburn.conf <<EOF
 # 由 build/chroot-setup.sh 在构建时生成，勿手改
 KLBURN_VERSION="${KLBURN_VERSION}"
@@ -314,6 +313,7 @@ KLBURN_EDITION="${KLBURN_EDITION:-full}"
 # 内存专用盘的压测时长（秒）。只有 mem 盘用得上；现场想改测多久，
 # 改这一行重新出盘即可，不需要动代码。
 MEM_BURN_SECONDS="${MEM_BURN_SECONDS:-150}"
+KLBURN_LANG="${KLBURN_LANG}"
 BUILD_DATE="$(date '+%Y-%m-%d %H:%M:%S')"
 BASE_OS="Ubuntu Server ${UBUNTU_POINT}"
 INCLUDE_NVIDIA="${INCLUDE_NVIDIA:-0}"
@@ -490,7 +490,7 @@ else
 fi
 
 # Shell quoting must survive later source of klburn.conf (including $ and quotes).
-for brand_key in COMPANY_NAME REPORT_TITLE PRODUCT_NAME BRAND_TAGLINE BRAND_CUSTOM BRAND_SHA256 PLATFORM_BUILD_ID; do
+for brand_key in OPEN_SOURCE_URL INTERNAL_ATTRIBUTION_TPL INTERNAL_ATTRIBUTION INTERNAL_ATTRIBUTION_TPL_EN INTERNAL_ATTRIBUTION_EN COMPANY_NAME REPORT_TITLE PRODUCT_NAME BRAND_TAGLINE BRAND_CUSTOM BRAND_SHA256 PLATFORM_BUILD_ID; do
   printf '%s=%q\n' "$brand_key" "${!brand_key}" >> /opt/klburn/klburn.conf
 done
 

@@ -399,6 +399,47 @@ else
 fi
 
 echo
+# Match through the target's own fontconfig configuration and cache. A TTC
+# contains multiple faces, including proportional families in the same file.
+if [[ -x "$ROOTFS/usr/bin/fbterm" ]]; then
+  ok "fbterm 可执行"
+else
+  bad "显示终端 fbterm 缺失"
+fi
+if python3 - "$ROOTFS" <<'PY'
+from pathlib import Path
+import os, subprocess, sys
+from fontTools.ttLib import TTFont
+
+root = Path(sys.argv[1]).resolve()
+family = "Noto Sans Mono CJK SC"
+env = dict(os.environ, FONTCONFIG_SYSROOT=str(root), FONTCONFIG_FILE="/etc/fonts/fonts.conf",
+           FONTCONFIG_PATH=str(root / "etc/fonts"))
+face, path, index = subprocess.check_output(
+    ["fc-match", "-f", "%{family[0]}\\n%{file}\\n%{index}", family],
+    text=True, env=env).splitlines()
+if face != family:
+    sys.exit("实际匹配字体族为 " + face)
+file = Path(path)
+if not file.is_relative_to(root):
+    file = root / path.lstrip("/")
+if not file.resolve().is_relative_to(root):
+    sys.exit("字体文件在目标 rootfs 之外")
+with TTFont(file, fontNumber=int(index), lazy=True) as font:
+    cmap = font.getBestCmap()
+    advances = font["hmtx"]
+    def width(ch):
+        return advances[cmap[ord(ch)]][0]
+    if not (0 < width("i") == width("W") == width("0") and
+            all(width(ch) == 2 * width("0") for ch in "中测温")):
+        sys.exit("中文与 ASCII 字形的实际前进宽度不满足 2:1")
+PY
+then
+  ok "Noto Sans Mono CJK SC 实际字形宽度为 2:1"
+else
+  bad "目标字体匹配或字形宽度对账失败"
+fi
+
 if grep -qx 'KLBURN_EDITION="mem"' "$ROOTFS/opt/klburn/klburn.conf"; then
   echo "=== 内存盘精简对账 ==="
   if grep -qx 'INCLUDE_NVIDIA="0"' "$ROOTFS/opt/klburn/klburn.conf"; then
@@ -409,7 +450,7 @@ if grep -qx 'KLBURN_EDITION="mem"' "$ROOTFS/opt/klburn/klburn.conf"; then
   mapfile -t EXTRA_TOOLS < <(find "$ROOTFS/opt/klburn/tools" -type f 2>/dev/null)
   (( ${#EXTRA_TOOLS[@]} == 0 )) && ok "mem 无 GPU/阵列卡/性能基准 vendor 程序" \
     || bad "mem 留下了整机 vendor 程序: ${EXTRA_TOOLS[*]}"
-  for entry in nvidia-smi nvme smartctl ipmitool fio sysbench mstflint fwupdmgr fbterm; do
+  for entry in nvidia-smi nvme smartctl ipmitool fio sysbench mstflint fwupdmgr; do
     if [[ -e "$ROOTFS/usr/bin/$entry" || -e "$ROOTFS/usr/sbin/$entry" ]]; then
       bad "mem 留下了整机专属命令 $entry"
     else
@@ -423,9 +464,7 @@ if grep -qx 'KLBURN_EDITION="mem"' "$ROOTFS/opt/klburn/klburn.conf"; then
   (( ${#GPU_FILES[@]} == 0 )) && ok "mem 无 NVIDIA/CUDA 模块与计算库" \
     || bad "mem 留下 NVIDIA/CUDA 文件: ${GPU_FILES[*]}"
 else
-  for entry in /usr/bin/fbterm /usr/share/fonts/truetype/wqy/wqy-microhei.ttc /opt/klburn/disk-confirm-console.sh; do
-    rootfs_exists "$entry" && ok "双语硬盘确认组件存在：$entry" || bad "双语硬盘确认组件缺失：$entry"
-  done
+  rootfs_exists /opt/klburn/disk-confirm-console.sh && ok "硬盘确认组件已安装" || bad "硬盘确认组件缺失"
 fi
 printf '通过 %d 项，失败 %d 项\n' "$PASS" "$FAIL"
 exit $(( FAIL > 0 ? 1 : 0 ))

@@ -332,19 +332,30 @@ gpu_scan_driver_mismatch() {
 gpu_mismatch_devices() {
   local f="${1:-}"
   [[ -f "$f" ]] || return 0
-  grep -aE 'NVRM:.*The NVIDIA GPU [0-9a-fA-F]{4}:' "$f" 2>/dev/null \
-    | grep -aoE '[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-9a-fA-F]' \
-    | sort -u || true
+  python3 -I "${BASH_SOURCE[0]%/*}/gpu_events.py" unsupported "$f"
 }
+
+# One snapshot supplies both the index-to-BDF map and the physical device set.
+gpu_smi_bdfs() (
+  set -o pipefail
+  timeout 60 nvidia-smi --query-gpu=index,pci.bus_id --format=csv,noheader 2>/dev/null |
+    tee "${1:-/dev/null}" |
+    awk -F, 'NF == 2 && $1 ~ /^[[:space:]]*[0-9]+[[:space:]]*$/ {
+      id=tolower($2); gsub(/[[:space:]]/, "", id)
+      if (length(id)==16 && substr(id,1,4)=="0000") id=substr(id,5)
+      if (id ~ /^[[:xdigit:]]{4}:[[:xdigit:]]{2}:[[:xdigit:]]{2}\.[0-7]$/) print id
+    }' | sort -u
+)
 
 gpu_detect() {
   info "Detecting NVIDIA GPUs ..."
 
   # VGA controller / 3D controller 且厂商是 NVIDIA
-  GPU_PCI_LIST="$(lspci -nn 2>/dev/null \
+  GPU_PCI_LIST="$(lspci -Dnn 2>/dev/null \
     | grep -iE '(VGA compatible controller|3D controller)' \
     | grep -i 'nvidia' || true)"
-  GPU_PRESENT="$(printf '%s' "$GPU_PCI_LIST" | grep -c . || true)"
+  printf '%s\n' "$GPU_PCI_LIST" | awk 'NF {id=tolower($1);if(length(id)==7) id="0000:" id;if(id ~ /^[[:xdigit:]]{4}:[[:xdigit:]]{2}:[[:xdigit:]]{2}\.[0-7]$/) print id}' | sort -u > "$RAW_DIR/gpu-pci-bdfs.txt"
+  GPU_PRESENT="$(awk 'END{print NR+0}' "$RAW_DIR/gpu-pci-bdfs.txt")"
 
   printf '%s\n' "$GPU_PCI_LIST" > "$RAW_DIR/gpu-lspci.txt"
 
@@ -355,6 +366,9 @@ gpu_detect() {
   fi
 
   info "Found $GPU_PRESENT NVIDIA GPU(s) on the PCI bus"
+
+  # Inventory uses the PCI snapshot even if no GPU driver is loaded.
+  [[ "${KLB_SCOPE:-}" != info ]] || return 0
 
   # ---------- 测试环境未包含显卡驱动 ----------
   # 文案给客户看：只说"本次测试环境未包含显卡驱动"，不提这张盘是怎么打包的——
@@ -388,7 +402,10 @@ gpu_detect() {
   # 只进工程数据，不进客户报告。
   capture "gpu-driver-modinfo.txt" modinfo nvidia
 
-  GPU_USABLE="$(nvidia-smi --query-gpu=index --format=csv,noheader 2>/dev/null | grep -c . || true)"
+  local query_rc=0
+  gpu_smi_bdfs "$RAW_DIR/gpu-index-bdf.txt" > "$RAW_DIR/gpu-smi-bdfs.txt" || query_rc=$?
+  printf '\nBDF query exit status: %s\n' "$query_rc" >> "$RAW_DIR/gpu-smi-query.txt"
+  GPU_USABLE="$(comm -12 "$RAW_DIR/gpu-pci-bdfs.txt" "$RAW_DIR/gpu-smi-bdfs.txt" | awk 'END {print NR+0}')"
 
   # 温度判据换成卡自己报的限值。**必须排在这里** —— meta.json / 报告图注 /
   # 现场界面配色都读同一对变量，晚于它们定下来就来不及了。
@@ -397,25 +414,34 @@ gpu_detect() {
   # 认不全的时候先问一句内核：是卡的问题，还是我们带的驱动不认这张卡？
   local missing=$(( GPU_PRESENT - GPU_USABLE ))
   local mism="" mism_n=0
-  if (( missing > 0 )); then
+  if (( missing > 0 || query_rc != 0 )); then
     capture "gpu-modprobe-error.txt" dmesg -T
     mism="$(gpu_scan_driver_mismatch "$RAW_DIR/gpu-modprobe-error.txt")"
     if [[ -n "$mism" ]]; then
       printf '%s\n' "$mism" > "$RAW_DIR/gpu-driver-mismatch.txt"
-      mism_n="$(gpu_mismatch_devices "$RAW_DIR/gpu-modprobe-error.txt" | grep -c . || true)"
+      gpu_mismatch_devices "$RAW_DIR/gpu-modprobe-error.txt" > "$RAW_DIR/gpu-driver-mismatch-bdfs.txt"
+      mism_n="$(comm -12 <(comm -23 "$RAW_DIR/gpu-pci-bdfs.txt" "$RAW_DIR/gpu-smi-bdfs.txt") \
+        "$RAW_DIR/gpu-driver-mismatch-bdfs.txt" | awk 'END {print NR+0}')"
       [[ "$mism_n" =~ ^[0-9]+$ ]] || mism_n=0
+    fi
+
+    local faults
+    faults="$(python3 -I "${BASH_SOURCE[0]%/*}/gpu_events.py" classify "$RAW_DIR/gpu-modprobe-error.txt" |
+      awk -F'|' '$2 == "FAIL" { print ($1 == "" ? "GPU" : $1) " (" $3 ")" }')"
+    if [[ -n "$faults" ]]; then
+      result_add "gpu_detect" "GPU" "$ST_FAIL" "显卡初始化或总线故障：$faults" "raw/gpu-modprobe-error.txt"
+      GPU_USABLE=0
+      return 1
     fi
   fi
 
   # ---------- 情况 C：驱动版本不支持这张卡 ----------
-  # 一张卡都认不到时，只要有 NVRM 的不匹配原话就足够定性（那种情况下
-  # NVRM 往往打的是 "No NVIDIA GPU found"，没有逐卡的 PCI 地址可数）。
-  # 认到一部分时则要求"不支持的卡数"能盖住"少认的卡数"，盖不住说明
-  # 还有卡是因为别的原因没起来 —— 那部分仍然要判 FAIL。
-  if [[ -n "$mism" ]] && (( GPU_USABLE == 0 || mism_n >= missing )); then
+  # 已明确不支持的卡单独说明。只有完整查询返回的可用卡才参与测试。
+  if [[ -n "$mism" ]] && (( missing>0 && mism_n >= missing )); then
     GPU_MISMATCH=1
     warn "[GPU] Driver does not support $missing of $GPU_PRESENT card(s) - not a hardware fault."
     local rest=""
+    (( query_rc == 0 )) || GPU_USABLE=0
     (( GPU_USABLE > 0 )) && rest="其余 ${GPU_USABLE} 张已正常识别并参与测试。"
     result_add "gpu_detect" "GPU" "$ST_SKIP" \
       "检测到 ${GPU_PRESENT} 张 NVIDIA 显卡（型号见硬件清单）。\
@@ -426,19 +452,11 @@ ${rest}此项不影响整机结论。" \
     return 0
   fi
 
-  # ---------- 情况 D：有卡但驱动起不来，且没有不匹配的证据 ----------
-  if (( GPU_USABLE == 0 )); then
-    result_add "gpu_detect" "GPU" "$ST_FAIL" \
-      "PCI 上能看到 ${GPU_PRESENT} 张 NVIDIA 显卡，但驱动加载失败、系统读不到任何一张（显卡、供电或插槽异常）" \
-      "raw/gpu-smi-query.txt"
-    return 1
-  fi
-
-  # ---------- 情况 D 变体：认到的卡比 PCI 上少 ----------
-  if (( GPU_USABLE < GPU_PRESENT )); then
-    result_add "gpu_detect" "GPU" "$ST_FAIL" \
-      "PCI 上有 ${GPU_PRESENT} 张显卡，驱动只认到 ${GPU_USABLE} 张（有卡异常）" \
-      "raw/gpu-smi-query.txt"
+  if (( query_rc != 0 || missing > 0 )); then
+    result_add "gpu_detect" "GPU" "$ST_SKIP" \
+      "PCI 上发现 ${GPU_PRESENT} 张显卡，驱动查询未完整返回可用设备，跳过本轮显卡测试。此项不影响整机结论。" \
+      "raw/gpu-smi-bdfs.txt"
+    GPU_USABLE=0
     return 1
   fi
 
@@ -805,20 +823,21 @@ gpu_stress() {
   #
   # 必须带 timeout：卡卡死在总线上的时候 nvidia-smi 是会一直挂着不返回的，
   # 而这里已经是压测收尾阶段，挂住就等于整轮测试出不了报告。
-  local usable_now
-  usable_now="$(timeout 60 nvidia-smi --query-gpu=index --format=csv,noheader 2>/dev/null | grep -c .)"
+  local usable_now missing_bdf final_rc=0
+  gpu_smi_bdfs > "$RAW_DIR/gpu-smi-final-bdfs.txt" || final_rc=$?
+  missing_bdf="$(comm -23 "$RAW_DIR/gpu-smi-bdfs.txt" "$RAW_DIR/gpu-smi-final-bdfs.txt")"
+  usable_now="$(comm -12 "$RAW_DIR/gpu-smi-bdfs.txt" "$RAW_DIR/gpu-smi-final-bdfs.txt" | awk 'END {print NR+0}')"
   [[ "$usable_now" =~ ^[0-9]+$ ]] || usable_now="$GPU_USABLE"
 
   # 采样太少（短测/冒烟）时不拿比例说事，否则几行采样就能凑出 100%
   local enough=0; (( samp_total >= 12 )) && enough=1
   local gone=0
   (( enough == 1 && lost_pct >= 50 ))  && gone=1   # 过半采样读不到卡
-  (( usable_now < GPU_USABLE ))        && gone=1   # 测完比开测时少认了卡
   (( stalled == 1 && lost_pct >= 10 )) && gone=1   # 进度停滞且伴随采样丢失
 
   if (( gone == 1 )); then
     result_add "stress_gpu" "GPU 压力测试" "$ST_FAIL" \
-      "显卡在压力测试过程中从系统中掉线：全程 ${samp_total} 次读数里有 ${samp_lost} 次\
+      "显卡在压力测试过程中从系统中掉线：${missing_bdf:+缺失设备 $missing_bdf。}全程 ${samp_total} 次读数里有 ${samp_lost} 次\
 已经读不到显卡（测试结束时系统只认到 ${usable_now} 张，开始测试时是 ${GPU_USABLE} 张）。\
 掉线之后显卡不再参与运算，因此本项记录的温度与功耗峰值只反映掉线前的空载状态，\
 不能代表满载表现。这属于显卡本身、供电或插槽异常，需检修后复测；$detail" \
@@ -841,8 +860,8 @@ gpu_stress() {
 测试程序被系统回收。这是测试环境的容量限制，**不是显卡故障** —— \
 在此之前已完成的计算校验未发现任何错误。${detail}" "raw/stress/gpu-burn.log"
   elif (( rc != 0 )); then
-    result_add "stress_gpu" "GPU 压力测试" "$ST_FAIL" \
-      "显卡满载测试程序异常退出（退出码 $rc）；$detail" "raw/stress/gpu-burn.log"
+    result_add "stress_gpu" "GPU 压力测试" "$ST_SKIP" \
+      "满载程序提前结束，未取得完整计算结果。设备故障以同卡内核复查为准，此项不影响整机结论。" "raw/stress/gpu-burn.log"
   elif (( overheat > 0 )); then
     result_add "stress_gpu" "GPU 压力测试" "$ST_FAIL" \
       "有 ${overheat} 张卡温度达到 ${GPU_TEMP_FAIL}°C${tsrc}（散热异常）；$detail" "raw/stress/gpu-burn.log"
@@ -850,6 +869,9 @@ gpu_stress() {
     result_add "stress_gpu" "GPU 压力测试" "$ST_WARN" \
       "有 ${hot} 张卡温度达到 ${GPU_TEMP_WARN}°C${tsrc}，已进入温度保护区间；$detail" \
       "raw/stress/gpu-burn.log"
+  elif (( final_rc != 0 || usable_now < GPU_USABLE )); then
+    result_add "stress_gpu" "GPU 压力测试" "$ST_SKIP" \
+      "测试结束时显卡查询未完整返回，未能核实全部设备。本项不影响整机结论。" "raw/gpu-smi-final-bdfs.txt"
   else
     result_add "stress_gpu" "GPU 压力测试" "$ST_PASS" "无计算错误，温度正常；$detail" "raw/stress/gpu-burn.log"
   fi

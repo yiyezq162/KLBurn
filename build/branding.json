@@ -7,5 +7,8 @@
   "tagline": "Server Factory Burn-in Test",
   "custom": false,
   "logo": "",
-  "logo_sha256": ""
+  "logo_sha256": "",
+  "open_source_url": "https://github.com/yiyezq162/KLBurn",
+  "internal_attribution_tpl": "由 {display_name} 构建",
+  "internal_attribution_tpl_en": "Built by {display_name}"
 }

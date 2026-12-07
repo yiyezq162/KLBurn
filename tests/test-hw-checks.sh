@@ -2962,24 +2962,24 @@ scope_spec() {
 inventory     full cpu mem gpu disk info
 platform      full cpu mem gpu disk info
 conform       full cpu mem gpu disk info
-nic           full cpu mem gpu disk info
-gpu_health    full gpu info
-bench_cpu     full cpu info
-bench_mem     full mem info
-bench_gpu     full gpu info
-bench_disk    full disk info
+nic           full cpu mem gpu disk
+gpu_health    full gpu
+bench_cpu     full cpu
+bench_mem     full mem
+bench_gpu     full gpu
+bench_disk    disk
 validate_cpu  full cpu
 validate_gpu  full gpu
 stress_cpu    full cpu
 stress_mem    full mem
 stress_gpu    full gpu
-stress_disk   full disk
+stress_disk   disk
 verify_ecc    full cpu mem
 verify_throttle full cpu
 verify_disk   full disk
 verify_common full cpu mem gpu disk
 sensors_state full
-pcie_link     full gpu info
+pcie_link     full gpu
 EOF
 }
 
@@ -3092,10 +3092,8 @@ check "shell 不认识瞎编的范围" "no" "$(scope_valid nonsense && echo yes 
 #    往裸设备写数据会毁掉盘上原有内容，confirm_disk_write 是唯一的闸门。
 #    这条断言钉的是"没有任何一条路径能在不问的情况下把 DISK_CONFIRMED 置 1"。
 FT_SH="$LIB/../factory-test.sh"
-# 1.10.1 起有两处：硬盘专测那一路在选完范围时就问（提前问），
-# 全量档仍然在采集之后问。两处都必须是 confirm_disk_write 的成功分支。
-check "DISK_CONFIRMED=1 在主流程里只有这两处" "2" \
-      "$(grep -c '^\s*DISK_CONFIRMED=1\s*$' "$FT_SH" || true)"
+check "只有硬盘专项的确认分支可授权主动测盘" "1" \
+      "$(grep -c '^[[:space:]]*DISK_CONFIRMED=1[[:space:]]*$' "$FT_SH" || true)"
 # ⚠️ 别写成 `... | grep -q ...`：grep -q 命中就关管道，上游吃 SIGPIPE 退 141，
 #    而本脚本开着 pipefail，整条管道于是返回失败 —— 输出短的时候时好时坏。
 #    先接进变量再比（同一个坑 1.9.5 在 test-screen-render 里真踩到过）。
@@ -3107,9 +3105,7 @@ while IFS= read -r _dc_line; do
   case "$_dc_line" in *'if confirm_disk_write'*) ;; *) _dc_bad=$(( _dc_bad + 1 )) ;; esac
 done < <(grep -B1 '^\s*DISK_CONFIRMED=1\s*$' "$FT_SH" | grep -v '^\s*DISK_CONFIRMED=1\s*$' | grep -v '^--$')
 check "每一处 DISK_CONFIRMED=1 都必须紧跟在 confirm_disk_write 的成功分支里" "0" "$_dc_bad"
-# 两处：一处是"全量档要不要问破坏性写确认"，一处是"要不要真跑 fio"。
-# 两处都得在，缺前一处 = 全量档不问就跑，缺后一处 = 问了却不跑。
-check "破坏性写确认和硬盘压测两段都由 scope_runs stress_disk 管" "2" \
+check "硬盘压测必须经过范围过滤" "1" \
       "$(grep -c 'scope_runs stress_disk' "$FT_SH" || true)"
 
 # ---- 硬盘专测：确认屏必须排在选时长之前（1.10.1）----
@@ -3141,7 +3137,7 @@ check "作废的文案要说明这不是硬件故障" "1" \
 check "作废的文案要给出下一步怎么做" "1" \
       "$(printf '%s' "$_decl_txt" | grep -c '仅导出报告' || true)"
 # 硬盘专测不许被问两遍 —— 同一件事问两遍，现场会以为第一次没生效
-check "全量档那处确认要把硬盘专测排除掉（否则问两遍）" "1" \
+check "全量档没有主动测盘授权路径" "0" \
       "$(grep -c 'scope_runs stress_disk .*KLB_SCOPE" != "disk"' "$FT_SH" || true)"
 unset _dc_bad _dc_line _p_scan _p_conf _p_dur _p_coll _decl_txt
 
@@ -3183,7 +3179,7 @@ unset _ST_SH _confirm
 # 选了显卡专项、插的却是没有独立显卡的机器。1.9.6 之前这种情况一路跑到底、
 # 打绿色 PASS，下面还写着"本轮只对显卡做了压力测试与专项诊断"——一项都没做。
 check "gpu 范围 + 没有可用显卡 -> 置 SCOPE_ABORT" "1" \
-      "$(grep -cE 'if \[\[ "\$KLB_SCOPE" == "gpu" \]\] && \(\( GPU_USABLE == 0 \)\); then' "$FT_SH" || true)"
+      "$(grep -cE 'if \[\[ "\$KLB_SCOPE" == "gpu" \]\] && \(\( GPU_PRESENT == 0 \)\); then' "$FT_SH" || true)"
 # ⚠️ 要连**下一行**一起看。`KLB_SCOPE == "disk" && ${#DISK_CAND[@]} == 0`
 #    这个条件在 factory-test.sh 里出现两次：一次是这条跳出分支，另一次是
 #    破坏性写确认那一段用来填 DISK_SKIP_REASON。只数条件本身会数出 2，
@@ -3203,10 +3199,9 @@ check "三条判定的状态都必须是 FAIL" "3" \
 #    "选了 CPU 专测却没有 CPU"这件事不存在。多写一档就是凭空多一条误判路径。
 check "不许给 cpu / mem 也加这条（没有它们机器开不了机）" "0" \
       "$(grep -cE 'KLB_SCOPE" == "(cpu|mem)" \]\] && \(\(' "$FT_SH" || true)"
-# 跳出必须是**真的跳出**。六处：配置核对屏、破坏性写确认（别问一个不会执行的
-# 擦盘）、性能基准+专项验证、压测、PCIe 链路判定、测后复查。
+# 确认已在范围选择时完成。作废要挡住后续五段。
 # 少守一处的后果是"说跳出了其实还在跑"，比不跳出更难查。
-check "SCOPE_ABORT 要挡住六段（核对屏 / 写确认 / 基准 / 压测 / PCIe / 复查）" "6" \
+check "SCOPE_ABORT 要挡住核对屏、基准、压测、PCIe 与复查" "5" \
       "$(grep -cE 'SCOPE_ABORT == 0' "$FT_SH" || true)"
 # ⚠️ 这条 FAIL 说的是「这一轮作废」，**不是「这台机器坏了」**。
 #    没装显卡 / 没有可测盘 / 现场没确认擦盘，机器本身都没有任何毛病 ——
@@ -4016,8 +4011,8 @@ PSU3_Vout        | 0.000      | Volts      | nr    | 10.500    | 11.000    | 11.
 PSU3_FanSpeed    | 0.000      | RPM        | nr    | 1200.000  | 1400.000  | 1600.000  | 40000.000 | 42000.000 | 45000.000
 PSU3_Hs_Temp     | 36.000     | degrees C  | ok    | -15.000   | -10.000   | -5.000    | 108.000   | 112.000   | 115.000
 EOF
-check "不告诉它 PSU3 没进电 -> 照旧三条 zero（这就是 1.10.0 现场那三条）" "3" \
-      "$(ipmi_sensor_scan "$TMP/sensors-noac.txt" | grep -c '^zero|' || true)"
+check "没有 PSU 失电证据时，三条真实 nr 均保留为临界故障" "3" \
+      "$(ipmi_sensor_scan "$TMP/sensors-noac.txt" | grep -c '^crit|' || true)"
 check "告诉它 PSU3 没进电 -> 三条降级成 noac" "3" \
       "$(ipmi_sensor_scan "$TMP/sensors-noac.txt" 3 | grep -c '^noac|' || true)"
 check "  降级之后一条 zero 都不剩" "0" \
@@ -4029,13 +4024,13 @@ check "  别的电源一个字都不动" "1" \
 # ⚠️ 豁免只认那一路。编号对不上就不许降级 —— 否则一条真停转的风扇会被
 #    "反正有电源没插线"顺手放过，那是这条改动最危险的失败方式。
 check "豁免的是 PSU4 时，PSU3 的三个 0 照样亮" "3" \
-      "$(ipmi_sensor_scan "$TMP/sensors-noac.txt" 4 | grep -c '^zero|' || true)"
+      "$(ipmi_sensor_scan "$TMP/sensors-noac.txt" 4 | grep -c '^crit|' || true)"
 # 编号后面必须紧跟非数字：豁免 3 不许命中 PSU31
 cat > "$TMP/sensors-noac2.txt" <<'EOF'
 PSU31_Vin        | 0.000      | Volts      | nr    | 76.000    | 80.000    | 86.000    | 280.000   | 290.000   | 304.000
 EOF
 check "豁免 3 不许命中 PSU31（编号后要紧跟非数字）" "1" \
-      "$(ipmi_sensor_scan "$TMP/sensors-noac2.txt" 3 | grep -c '^zero|' || true)"
+      "$(ipmi_sensor_scan "$TMP/sensors-noac2.txt" 3 | grep -c '^crit|' || true)"
 # ⚠️ 非电源的 0 读数**一条都不许**被这个豁免碰到。机箱风扇停转是工厂最常见的
 #    缺陷之一，它和"某一路电源没插线"毫无关系。
 cat > "$TMP/sensors-noac3.txt" <<'EOF'
@@ -4048,7 +4043,7 @@ check "机箱风扇停转不受电源豁免影响（照旧 zero）" "1" \
 check "豁免列表可以有多路" "3" \
       "$(ipmi_sensor_scan "$TMP/sensors-noac.txt" "2 3 4" | grep -c '^noac|' || true)"
 check "空豁免列表 = 什么都不豁免（默认方向是多报，不是漏报）" "3" \
-      "$(ipmi_sensor_scan "$TMP/sensors-noac.txt" "" | grep -c '^zero|' || true)"
+      "$(ipmi_sensor_scan "$TMP/sensors-noac.txt" "" | grep -c '^crit|' || true)"
 
 # 上告警线（unc）和上临界线（ucr）要分开：一个是 WARN 一个是 FAIL
 cat > "$TMP/sensors-temp.txt" <<'EOF'

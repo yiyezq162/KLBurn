@@ -310,6 +310,8 @@ stress_mem() {
   threads="$(nproc)"; (( threads > 16 )) && threads=16
 
   local pct=$(( target_mb * 100 / total_mb ))
+  metric_add "mem" "测试容量MB" "$target_mb"
+  metric_add "mem" "占识别容量" "${pct}%"
   info "[MEM] total ${total_mb}MB, available ${avail_mb}MB, reserved ${reserve_mb}MB for the live OS"
   info "[MEM] -> testing ${target_mb}MB (${pct}% of total), $(fmt_dur "$secs")"
 
@@ -345,8 +347,6 @@ stress_mem() {
   # 这里同样没有 monitor_stop —— 上面就没起采样器。
   # （留着也只是空转，但会让下一个读代码的人以为这里有个采样器该被停掉。）
 
-  metric_add "mem" "测试容量MB" "$target_mb"
-  metric_add "mem" "占识别容量" "${pct}%"
   metric_add "mem" "测试工具" "$MEM_TOOL"
 
   # 说"系统识别内存"而不是"总内存"：装机容量和系统识别容量可能对不上

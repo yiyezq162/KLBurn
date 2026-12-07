@@ -636,6 +636,38 @@ r08 那份真机报告上印过：
 `tests/test-report-render.sh` 里每个范围各生成一份报告逐条断言，
 `tests/mutate.sh` 的 `info-scope-green-pass` 守着第 3 条。
 
+### 14. 2.0.0 交付物、分享二维码、开源署名与多语言规范（2.0.0 起）
+
+2.0.0 起客户交付包在原有 `<报告目录名>.html` 与 `.pdf` 基础上，增加以下四项硬性约定：
+
+1. **视觉与排版（R1 Obsidian Slate）**：客户报告采用深色抬头（`#0f172a` -> `#1e293b` + 冷青强调线），
+   八张硬件清单表（系统 / CPU / 内存 / 硬盘 / 阵列卡 / 网卡 / 显卡 / 电源）信息零丢失；
+   报告内**不允许出现任何死链接**（禁止指向交付包中不存在的 `.txt` 文件）。
+2. **在线分享二维码（`share_url`）**：仅当 `meta.json` 或 `run_manifest.json` 中存在有效
+   `https://` / `http://` 格式的 `share_url` 时，在抬头右侧内嵌纯 Python 生成的离线 `<svg>` 二维码；
+   无 `share_url` 时不显示二维码块。页面零外链（无外部 `src` / `href`），满足 Portal `/s/{token}` 的
+   `default-src 'none'` CSP 沙箱要求。
+3. **开源地址与定制构建署名**：客户报告与内部报告页脚均以纯文本展示项目开源地址
+   （`https://github.com/yiyezq162/KLBurn`），定制构建同时展示 `由 {display_name} 构建`
+   （英文版 `Built by {display_name}`）。开源地址不使用外链 `<a>`，保持单文件完全离线。
+4. **AI / Portal 安全的 `customer_report.json` 与内嵌数据块**：
+   每次生成客户报告时，同步原子写入 `customer_report.json`，并在客户 HTML 尾部内嵌
+   `<script type="application/json" id="klburn-report-data">`。
+   其 schema 严格封闭（`schema_version: 2`），与 Portal `internal/logs/customer.go` 一致：
+   - 顶层仅允许 `schema_version`、`edition`、`scope`、`verdict`、`hardware`、`checks` 六个字段；
+   - `hardware[]` 仅允许公开设备类别（`system/cpu/memory/disk/raid/network/gpu/psu`）与脱敏后的
+     `model`、`count`、`capacity_bytes`，**绝不包含**序列号、UUID、MAC、通电时间、寿命、工具名、
+     commit hash 或内部路径；
+   - `checks[]` 仅保留脱敏后的组件类别与 `PASS/FAIL/WARN/SKIP` 状态；
+   - `scope == "info"` 不得出现 `verdict == "PASS"`；存在任何 `FAIL` 时 `verdict` 必为 `FAIL`。
+5. **中英文双语交付（`--lang zh|en`）与占位符同步**：
+   客户报告与内存专用报告支持 `--lang zh|en`（默认 `zh`），两种语言均受 `FORBIDDEN` 禁词表约束。
+   空值 / 占位符清单 `BOGUS` 同步过滤 `/psn/`（防止厂商占位符串当作真实序列号印进报告）。
+   主板 RTC 无效（`clock_quality == "invalid"` 或空 `start_time`）时，报告明示「时钟未同步」，
+   不伪造测试时间戳。
+6. **开机终端界面红线（H2+）**：开机 TUI 绝不出现「内部报告」「INTERNAL」「客户版」「正在上传」「同步中」「补传队列」「Stage 2 已推送」等字样；
+   仅在内部构建且已启用同步时，于顶栏右侧显示静默状态（`● 联网中·同步启用` / `○ 离线模式`，ASCII 回退 `* ONLINE` / `o OFFLINE`），公开开源构建不显示任何同步字样。
+
 ---
 
 ## 三、客户报告里应该有的东西

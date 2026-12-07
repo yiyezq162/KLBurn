@@ -61,6 +61,7 @@ from generate_report import (  # noqa: E402
     kv_block, profile_text, read_json, read_text, scope_cn, scope_of,
     svg_line_chart, table,
 )
+from report_i18n import is_clock_invalid  # noqa: E402
 
 # ============================================================ 评估等级
 
@@ -179,6 +180,10 @@ RAW_INDEX = (
      "看有没有成功连上 NTP；没联网时时间来自主板 RTC"),
 
     # ---------------- 系统 ----------------
+    (r"^inventory\.json(\.tmp)?$", "系统",
+     "本轮统一硬件台账快照（CPU/内存/存储/网卡/GPU/电源 FRU 合并结果）",
+     "核对电源 FRU、CPU 功耗墙或台账归并来源时",
+     "JSON 结构按组件分区记录各来源归并后的实时硬件字段"),
     (r"^dmidecode\.txt$", "系统",
      "完整的 DMI/SMBIOS 表（主板、BIOS、CPU、内存、插槽全在里面）",
      "任何「这台机器到底是什么配置」的问题",
@@ -417,6 +422,30 @@ RAW_INDEX = (
      "内核里 NVRM 打的原话（含「这张卡我不支持」那几行）",
      "GPU 判定出现 SKIP「驱动与显卡不匹配」时",
      "搜 not supported by；这是「驱动旧了」而不是「卡坏了」的直接证据"),
+    (r"^gpu-delta\.txt$", "GPU",
+     "压测期间新增的显卡硬件/驱动故障事件（XID / GSP / Fallen off bus）",
+     "显卡异常判定为 FAIL 或怀疑压测中出现掉卡、GSP 崩溃时",
+     "按时间顺序记录压测区间内新增的 NVRM/XID 故障行"),
+    (r"^gpu-driver-mismatch-bdfs\.txt$", "GPU",
+     "驱动明确不支持的显卡 PCI 总线地址（BDF）清单",
+     "多卡混插或驱动版本不匹配、需区分不匹配卡与故障卡时",
+     "每行一个 BDF，对照 gpu-pci-bdfs.txt 确认被驱动拒绝的卡"),
+    (r"^gpu-index-bdf\.txt$", "GPU",
+     "nvidia-smi 卡号与 PCI 总线地址（BDF）的对照表",
+     "将压测日志里的 GPU N 编号对应到主板具体 PCIe 槽位时",
+     "每行记录卡号与对应 PCI BDF，便于定位物理插槽"),
+    (r"^gpu-pci-bdfs\.txt$", "GPU",
+     "PCI 总线上枚举到的全部 NVIDIA 显卡 BDF 清单",
+     "核对装机卡数、查哪张卡没被驱动拉起时",
+     "与 gpu-smi-bdfs.txt 比对即可看出缺失的物理卡"),
+    (r"^gpu-smi-bdfs\.txt$", "GPU",
+     "压测前 nvidia-smi 识别到的在线显卡 BDF 清单",
+     "核对压测开始前可用显卡清单时",
+     "每行一个 BDF，作为压测前后在线状态基线"),
+    (r"^gpu-smi-final-bdfs\.txt$", "GPU",
+     "压测后 nvidia-smi 识别到的在线显卡 BDF 清单",
+     "怀疑压测期间发生掉卡（GPU Fallen off bus）时",
+     "与 gpu-smi-bdfs.txt 对照，减少的 BDF 即压测期间离线卡"),
     (r"^deep/nvidia-inventory\.csv$", "GPU",
      "逐卡清单：序列号 / VBIOS / 显存 / PCIe 额定与实际代数宽度",
      "核对显卡台账、或者怀疑卡没插到底时",
@@ -476,6 +505,15 @@ RAW_INDEX = (
     (r"^dmesg-mem-new\.txt$", "内核日志", "压测期间**新增**的内存错误行",
      "内存盘的「压测期间内核日志」判 FAIL 时",
      "每一行都带着是哪个通道哪条 DIMM，直接对到明细表的槽位"),
+    (r"^bert-boot\.txt$", "内核日志", "开机前 ACPI BERT（引导错误记录表）快照",
+     "查机器上次异常重启或开机前固件记录的硬件错误时",
+     "有内容说明固件在本次启动前记录了引导级硬件错误"),
+    (r"^bert-delta\.txt$", "内核日志", "压测期间新增的 ACPI BERT 引导错误记录",
+     "压测期间固件上报新增引导错误记录时",
+     "对比 bert-boot.txt 的增量内容"),
+    (r"^kernel-live\.txt$", "内核日志", "压测期间实时内核错误事件流",
+     "需要回溯压测过程中何时首次出现 MCE/EDAC/GPU/PCIe 错误时",
+     "按时间顺序记录压测期间实时捕获的内核错误行"),
 
     # ---------------- 压测日志 ----------------
     (r"^stress/cpu-.*\.log$", "压测日志", "CPU 压测（stress-ng）的完整输出",
@@ -628,19 +666,20 @@ class Internal(Data):
 
     # ---------- 逐颗 CPU 封装温度（0.9.0 起才有这一列）----------
     def cpu_pkg_series(self):
-        """-> {0: [温度...], 1: [...]}；只取 CPU / 内存并发阶段。"""
-        return self._csv_multi("sys_metrics.csv", "cpu_pkg_temps", "cpu")
+        """-> {0: [温度...], 1: [...]}；只取 CPU / 内存并发阶段（兼容 2.0 burn 阶段）。"""
+        return self._csv_multi("sys_metrics.csv", "cpu_pkg_temps", ("cpu", "burn"))
 
     def _csv_multi(self, fname, col, phase=None):
-        """读一列"分号分隔的多个数值"，可按 phase 过滤。"""
+        """读一列"分号分隔的多个数值"，可按 phase（字符串或元组）过滤。"""
         path = os.path.join(self.run_dir, fname)
         out = {}
         if not os.path.exists(path):
             return out
+        allowed = (phase,) if isinstance(phase, str) else tuple(phase or ())
         with open(path, newline="", encoding="utf-8", errors="replace") as f:
             for row in csv.DictReader(f):
                 row_phase = (row.get("phase") or "").strip()
-                if phase and row_phase and row_phase != phase:
+                if allowed and row_phase and row_phase not in allowed:
                     continue
                 raw = (row.get(col) or "").strip()
                 if not raw:
@@ -653,7 +692,7 @@ class Internal(Data):
         return out
 
     def sys_extra_series(self):
-        """CPU / 内存并发阶段的负载和内存占用曲线。"""
+        """CPU / 内存并发阶段的负载和内存占用曲线（兼容 2.0 burn 阶段）。"""
         path = os.path.join(self.run_dir, "sys_metrics.csv")
         load, memused, total = [], [], None
         if not os.path.exists(path):
@@ -661,7 +700,7 @@ class Internal(Data):
         with open(path, newline="", encoding="utf-8", errors="replace") as f:
             for row in csv.DictReader(f):
                 phase = (row.get("phase") or "cpu").strip() or "cpu"
-                if phase != "cpu":
+                if phase not in ("cpu", "burn"):
                     continue
                 for key, bucket in (("load1", load), ("mem_used_mb", memused)):
                     v = num(row.get(key))
@@ -681,7 +720,7 @@ class Internal(Data):
         with open(path, newline="", encoding="utf-8", errors="replace") as f:
             for row in csv.DictReader(f):
                 phase = (row.get("phase") or "cpu").strip() or "cpu"
-                if phase != "cpu":
+                if phase not in ("cpu", "burn"):
                     continue
                 for key, bucket in (("ecc_ce", ce), ("ecc_ue", ue)):
                     v = num(row.get(key))
@@ -1045,9 +1084,13 @@ class Internal(Data):
     # ---------- raw/ 文件索引 ----------
     def raw_files(self, skip_prefix="INTERNAL_"):
         rows = []
+        if not os.path.isdir(self.raw):
+            return rows
         for root, _dirs, files in os.walk(self.raw):
             for fn in sorted(files):
                 p = os.path.join(root, fn)
+                if not os.path.isfile(p):
+                    continue
                 rel = os.path.relpath(p, self.raw).replace(os.sep, "/")
                 if rel.startswith(skip_prefix):
                     continue
@@ -1432,8 +1475,8 @@ def assess(d):
 # 打印也要能看：工程人员会打出来夹进机器箱。
 
 EXTRA_CSS = """
-.internal-banner{background:#7f1d1d;color:#fff;padding:12px 18px;border-radius:6px;
-margin:0 0 18px;font-weight:700;letter-spacing:.5px}
+.internal-banner{background:#7f1d1d;color:#fff;padding:12px 32px;border-radius:0;
+margin:0;font-weight:700;letter-spacing:.5px}
 .internal-banner span{display:block;font-weight:400;font-size:12.5px;opacity:.92;margin-top:4px}
 .toc{position:sticky;top:0;z-index:9;background:var(--bg);border-bottom:1px solid var(--line);
 padding:9px 0;margin:14px 0 4px;display:flex;flex-wrap:wrap;gap:6px 14px;font-size:12.5px}
@@ -1554,27 +1597,40 @@ def build_internal_html(d):
         raise KeyError(sid)
 
     # ================================================ 抬头
-    A('<div class="wrap"><header>')
+    A('<div class="wrap">')
     A('<div class="internal-banner">内部工程报告 · 请勿外发'
       "<span>这份是工程数据，包含设备台账字段、本轮测试的环境信息和源码版本，"
       "用于复盘和日后追溯。交付给客户的是报告目录下与目录同名的那个 .html。</span></div>")
-    A('<div class="company">%s</div>' % E(meta.get("company_name")))
+    A('<header class="r1-header"><div class="r1-hero-row"><div class="r1-hero-main">')
+    A('<div class="r1-eyebrow"><span class="r1-scope-pill">本轮范围：%s</span>'
+      '<span class="company">%s · 内部工程复盘</span></div>'
+      % (E(scope_cn(meta)), E(meta.get("company_name"))))
     A("<h1>%s ｜ 工程数据</h1>" % E(meta.get("report_title") or "服务器出厂老化测试报告"))
-    # 范围和机器标识并排：内部复盘时"这份是哪一轮"和"这份测了什么"是同一个问题。
-    A('<div class="sub">机器标识 <b>%s</b> ｜ 本轮范围 <b>%s</b></div>'
-      % (E(tag), E(scope_cn(meta))))
+    A('<div class="sub"><span>机器标识：<b>%s</b></span><span>整机序列号：<b>%s</b></span></div>'
+      % (E(tag), E(serial)))
+    A("</div>")
+    A('<div class="r1-hero-cards">'
+      '<div class="verdict v-%s"><div class="verdict-main">%s</div>'
+      '<div class="verdict-sub">通过 %d ｜ 失败 %d ｜ 告警 %d ｜ 跳过 %d</div></div></div></div>'
+      % (overall, overall, st.count("PASS"), st.count("FAIL"), st.count("WARN"), st.count("SKIP")))
     A("</header>")
+    A('<div class="r1-body">')
     A(nav_html())
 
     # ================================================ 一、结论摘要
     SEC("s1")
-    A('<div style="margin:10px 0 6px"><span class="verdict v-%s">%s</span>' % (overall, overall))
-    A('<span style="margin-left:16px" class="sub">通过 %d ｜ 失败 %d ｜ 告警 %d ｜ 跳过 %d'
-      "（整机结论只看有没有 FAIL）</span></div>"
+    A('<p class="sub">通过 %d ｜ 失败 %d ｜ 告警 %d ｜ 跳过 %d（整机结论只看有没有 FAIL）</p>'
       % (st.count("PASS"), st.count("FAIL"), st.count("WARN"), st.count("SKIP")))
 
     A("<h3>1.1 本轮参数</h3>")
     thr = meta.get("thresholds") or {}
+    clock_invalid = is_clock_invalid(meta, d.manifest)
+    start_disp = ("时钟未同步（主板 RTC 无效）"
+                  if (clock_invalid and not str(meta.get("start_time") or "").strip())
+                  else meta.get("start_time"))
+    end_disp = ("时钟未同步（主板 RTC 无效）"
+                if (clock_invalid and not str(meta.get("end_time") or "").strip())
+                else meta.get("end_time"))
     A(kv_block(OrderedDict([
         ("整机序列号", serial),
         ("测试范围", "%s（scope=%s）" % (scope_cn(meta), scope_of(meta))),
@@ -1586,8 +1642,8 @@ def build_internal_html(d):
         ("测试档位", profile_text(meta.get("profile"))),
         ("计划时长", fmt_dur(meta.get("planned_secs"))),
         ("实际耗时", fmt_dur(meta.get("elapsed_secs"))),
-        ("开始时间", meta.get("start_time")),
-        ("结束时间", meta.get("end_time")),
+        ("开始时间", start_disp),
+        ("结束时间", end_disp),
         ("硬盘破坏性压测", "已执行" if str(meta.get("disk_confirmed")) == "1" else "不在本轮范围内"),
         ("CPU 温度阈值", "告警 %s / 故障 %s °C"
          % (thr.get("cpu_temp_warn"), thr.get("cpu_temp_fail"))),
@@ -1655,6 +1711,9 @@ def build_internal_html(d):
     SEC("s3")
     A("<h3>3.1 CPU</h3>")
     A('<div class="dense">%s</div>' % table(d.cpus(), "未读到 CPU 信息"))
+    pl_txt = d.cpu_power_limit_text()
+    if pl_txt:
+        A('<p class="sub">CPU 功耗墙 / TDP：<code>%s</code></p>' % E(pl_txt))
     A("<h3>3.2 内存（逐条）</h3>")
     A('<div class="dense">%s</div>' % table(d.dimms(), "未检测到内存条信息"))
     A("<h3>3.3 存储</h3>")
@@ -1831,6 +1890,10 @@ def build_internal_html(d):
     got_any = False
     for title, rel in (("开机阶段筛出的硬件错误", "dmesg-errors-boot.txt"),
                        ("压测期间筛出的硬件错误", "dmesg-errors.txt"),
+                       ("压测期间新增的显卡异常事件", "gpu-delta.txt"),
+                       ("开机前固件引导错误记录（BERT）", "bert-boot.txt"),
+                       ("压测期间新增固件引导错误（BERT）", "bert-delta.txt"),
+                       ("压测期间实时内核错误流", "kernel-live.txt"),
                        ("压测期间新增的内核日志", "dmesg-delta.txt"),
                        ("压测期间 BMC 新增事件", "ipmi-sel-new.txt"),
                        ("压测后的 BMC 传感器读数", "ipmi-sensors-post.txt")):
@@ -1978,8 +2041,16 @@ def build_internal_html(d):
     A("<footer>")
     A("KLBurn v%s ｜ 源码 %s ｜ 生成自 %s<br>"
       % (E(meta.get("klburn_version")), E(meta.get("git_commit")), E(d.run_dir)))
+    oss_url = clean(meta.get("open_source_url")) or "https://github.com/yiyezq162/KLBurn"
+    attr = clean(meta.get("internal_attribution"))
+    if not attr and clean(meta.get("display_name")):
+        attr = "由 %s 构建" % clean(meta.get("display_name"))
+    extra_foot = ["开源地址：<code>%s</code>" % E(oss_url)]
+    if attr:
+        extra_foot.append(E(attr))
+    A("%s<br>" % " ｜ ".join(extra_foot))
     A("<b>内部工程报告，不随机器交付。</b>")
-    A("</footer></div>")
+    A("</footer></div></div>")
 
     return ('<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width,initial-scale=1">'
@@ -1993,6 +2064,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--run-dir")
     ap.add_argument("--out", default=None)
+    ap.add_argument("--lang", choices=("zh", "en"), default=None)
     # 给 tests/test-internal-report.sh 用：把 rootfs 里所有 capture() 的目标文件名
     # 逐个丢进来，有一个落到 UNKNOWN 就说明"采了数据却没写说明"。
     ap.add_argument("--classify", default=None,

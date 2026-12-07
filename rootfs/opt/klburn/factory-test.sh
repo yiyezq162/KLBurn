@@ -16,6 +16,7 @@ KLB_ROOT="/opt/klburn"
 # shellcheck source=lib/core.sh
 source "$KLB_ROOT/lib/core.sh"
 [[ -f "$KLB_ROOT/klburn.conf" ]] && source "$KLB_ROOT/klburn.conf"
+run_console "$0"
 source "$KLB_ROOT/lib/ui.sh"
 source "$KLB_ROOT/lib/storage.sh"
 source "$KLB_ROOT/lib/collect.sh"
@@ -38,6 +39,7 @@ DISK_CAND=(); DISK_INFO=(); DISK_EXCLUDED=(); DISK_SMART=()
 BURN_PIDS=()
 
 cleanup() {
+  run_stop_workers
   monitor_stop 2>/dev/null || true
   gpu_monitor_stop 2>/dev/null || true
   turbostat_stop 2>/dev/null || true
@@ -97,9 +99,6 @@ fi
 # 必须在算 RUN_STAMP 之前做：长期存放的机器常见纽扣电池没电，BIOS RTC 回退到
 # 乱七八糟的日期，等目录名、meta.json 时间戳都写死了才发现就晚了。
 # 连不上网（现场大多数情况本来就是离线的）就放弃，继续用现有 RTC 时间。
-section "NETWORK TIME SYNC (best-effort)"
-CLOCK_SYNCED=1
-try_sync_clock_via_network || CLOCK_SYNCED=0
 
 # ---------------------------------------------------------------- 选测试范围
 # 全量 / 只测 CPU / 只测内存 / 只测显卡 / 只测硬盘 / 仅导出报告。
@@ -108,14 +107,21 @@ try_sync_clock_via_network || CLOCK_SYNCED=0
 # （见 core.sh 的 get_machine_tag），而目录一旦建好就没法回头改了。
 # 时长菜单排在它后面 —— 先决定"测什么"，再决定"测多久"。
 select_scope
+CLOCK_SOURCE=rtc
+CLOCK_SYNCED=0
+if [[ "$KLB_SCOPE" != info ]]; then
+  section "NETWORK TIME SYNC (best-effort)"
+  try_sync_clock_via_network && CLOCK_SYNCED=1
+fi
 
 # ---------------------------------------------------------------- 建立本次运行目录
 SERIAL="$(get_serial)"
-RUN_STAMP="$(date '+%Y%m%d_%H%M%S')"
+run_identity || { fail "Cannot create run identity"; exit 1; }
 # 文件名格式：日期_时间_CPU_内存_范围，例如
 #   20260730_110512_2x-Intel-Xeon-Gold-6430_512GB_Full
 #   20260730_110512_2x-Intel-Xeon-Gold-6430_512GB_CPU
 MACHINE_TAG="$(get_machine_tag "$RUN_STAMP" "$KLB_SCOPE")"
+if (( CLOCK_SUSPECT )); then MACHINE_TAG="$RUN_STAMP"; fi
 # 报告和原始数据全部放进同一个以 MACHINE_TAG 命名的文件夹里，
 # out\ 根目录下不再直接堆 .html 文件——U 盘反复插不同机器测下来，
 # 历史记录一多，散落的文件会很难找。
@@ -129,7 +135,7 @@ MACHINE_TAG="$(get_machine_tag "$RUN_STAMP" "$KLB_SCOPE")"
 RUN_DIR="$RESULT_ROOT/$MACHINE_TAG"
 if [[ -e "$RUN_DIR" ]]; then
   dup=2
-  while [[ -e "${RUN_DIR}_$(printf '%02d' "$dup")" ]] && (( dup < 100 )); do
+  while [[ -e "${RUN_DIR}_$(printf '%02d' "$dup")" ]]; do
     dup=$(( dup + 1 ))
   done
   MACHINE_TAG="${MACHINE_TAG}_$(printf '%02d' "$dup")"
@@ -141,6 +147,7 @@ RAW_DIR="$RUN_DIR/raw"
 REPORT_HTML="$RUN_DIR/${MACHINE_TAG}.html"
 mkdir -p "$RAW_DIR"
 log_attach "$RUN_DIR/klburn.log"
+run_begin "$KLB_SCOPE" || { fail "Cannot initialize run manifest"; exit 1; }
 
 # 校时那一步跑在 RUN_DIR 建立之前，日志只能先落 /tmp，现在搬进来存证。
 # 以后再遇到"时间不对"，报告里直接就有 chronyd 的原话，不用靠猜。
@@ -153,7 +160,7 @@ info "Machine     : $MACHINE_TAG"
 info "Scope       : $(scope_label "$KLB_SCOPE")"
 info "Report      : $REPORT_HTML"
 [[ -n "${PLATFORM_BUILD_ID:-}" ]] && \
-  info "Platform    : private build ${PLATFORM_BUILD_ID:0:8} - this run's logs are uploaded at the end"
+  dbg "Platform    : private build ${PLATFORM_BUILD_ID:0:8} - this run's logs are uploaded at the end"
 if [[ "${DATA_OK:-0}" != "1" ]]; then
   warn "Report will NOT survive power-off (no USB data partition)."
 fi
@@ -163,18 +170,7 @@ fi
 # 只判"年份早于 2024"抓不到实际遇到的情况：现场机器 RTC 停在 2025-11，
 # 而这张介质是 2026-07 构建的，报告抬头就写了个八个月前的日期，一眼就看出不对。
 # 测试时间比介质的构建时间还早，一定是 RTC 不准 —— 这条判据比写死年份可靠。
-CLOCK_SUSPECT=0
-if [[ "$(date +%Y)" -lt 2024 ]]; then
-  CLOCK_SUSPECT=1
-  warn "System clock looks wrong ($(date)). Report timestamps may be off."
-else
-  build_epoch="$(date -d "${BUILD_DATE:-}" +%s 2>/dev/null || true)"
-  if [[ "$build_epoch" =~ ^[0-9]+$ ]] && (( $(date +%s) < build_epoch )); then
-    CLOCK_SUSPECT=1
-    warn "System clock ($(date '+%F %T')) is EARLIER than this media's build date (${BUILD_DATE})."
-    warn "Fix the date/time in BIOS - report timestamps will be wrong."
-  fi
-fi
+if (( CLOCK_SUSPECT )); then warn "RTC predates this media. Test time is unknown."; fi
 
 # ---------------------------------------------------------------- 枚举硬盘
 # ⚠️ **排在选时长之前**（1.10.1）。它本身只读 lsblk、几百毫秒，挪上来是为了
@@ -256,7 +252,7 @@ conformance_all
 # ⚠️ **只管显卡和硬盘这两档。** CPU 和内存不需要：没有这两样机器根本开不了机，
 #    "选了 CPU 专测却没有 CPU"这件事不存在。
 SCOPE_ABORT=0
-if [[ "$KLB_SCOPE" == "gpu" ]] && (( GPU_USABLE == 0 )); then
+if [[ "$KLB_SCOPE" == "gpu" ]] && (( GPU_PRESENT == 0 )); then
   SCOPE_ABORT=1
   result_add "scope_target_missing" "本轮测试未执行" "$ST_FAIL" \
     "本轮选择的是显卡专项测试，但本机未检测到可用的独立显卡，测试**未执行**。\
@@ -358,34 +354,6 @@ if (( SCOPE_ABORT == 0 )); then
   config_review 60
 fi
 
-# ---------------------------------------------------------------- 破坏性写确认
-#
-# ⚠️⚠️ **硬盘专测那一路，这道确认一个字都不许省。**
-#
-# `KLB_SCOPE=disk` 的意思是"这一轮要测硬盘"，**不是**"操作员已经同意擦盘"。
-# 往裸设备写数据会毁掉盘上原有内容，而 confirm_disk_write 是唯一的闸门 ——
-# 范围只决定这道闸门会不会被问到，绝不决定它开不开。
-# 现场不确认就只测读带宽（bench_disk_bw 是 rw=read + direct=1，一个字节都不写）。
-#
-# 反过来，不测硬盘的那几个范围里**不问**：那一屏是个 120 秒的输入框，
-# 问一个这轮根本不会执行的破坏性操作，只会让现场白等、白紧张一次。
-#
-# ⚠️ **硬盘专测那一路已经在选完范围时问过了**（见上面「硬盘专测：先确认再问
-#    时长」那一段），这里不再问第二遍 —— 同一件事问两遍，现场只会以为
-#    第一次没生效。全量档仍然在这里问：那一档硬盘压测是可选项，
-#    等采集和配置核对都过完再问，是为了让人先看到这台机器上有哪些盘。
-if scope_runs stress_disk && (( SCOPE_ABORT == 0 )) && [[ "$KLB_SCOPE" != "disk" ]]; then
-  if (( ${#DISK_CAND[@]} > 0 )); then
-    if confirm_disk_write 120; then
-      DISK_CONFIRMED=1
-    fi
-  else
-    DISK_SKIP_REASON="未发现可进行读写压力测试的本机硬盘（系统正在使用的磁盘不参与破坏性测试）"
-  fi
-elif [[ "$KLB_SCOPE" == "disk" ]] && (( ${#DISK_CAND[@]} == 0 )); then
-  DISK_SKIP_REASON="未发现可进行读写压力测试的本机硬盘（系统正在使用的磁盘不参与破坏性测试）"
-fi
-
 # ---------------------------------------------------------------- 时间分配
 # CPU / 内存 / GPU 并发跑，各自独立压满对应子系统，互不抢这段时间——
 # 三者都直接拿满用户选的总时长，不再按比例切开揉碎。以前"10 分钟"里 CPU
@@ -460,10 +428,11 @@ fi
 # 盘里没放对应的基准程序时，每一项都干净地判 SKIP，整段几秒钟就过去了 ——
 # 所以不需要额外的开关，也不影响不做性能核对的那些机器。
 BENCH_SECS=0
-if (( SCOPE_ABORT == 0 )); then
+if scope_has_stress && (( SCOPE_ABORT == 0 )); then
   # PCIe 链路全程复读从这儿开始起 —— 它要盖住**所有会给设备加载的阶段**
   # （基准、专项验证、压测），空闲降速的卡才有机会被读到回满的那一刻。
   # 详见 lib/collect.sh 里 pcie_link_monitor_start 上面那段。
+  run_state phase baseline
   pcie_link_monitor_start
 
   section "PHASE 2/5  BASELINE & DEVICE VALIDATION (idle machine)"
@@ -480,6 +449,7 @@ fi
 # turbostat 采样、没有测后复查。
 if scope_has_stress && (( SCOPE_ABORT == 0 )); then
   # BMC 事件差分的基准贴着正式压测开始刷新，避免把前面的性能基准事件算进来。
+  run_state phase burn
   refresh_sel_baseline || true
   stress_init
 
@@ -575,6 +545,7 @@ fi
 # 范围里的部件压根不在这台机器上（SCOPE_ABORT）时同理 —— 什么都没压过，
 # 也就没有"压测把什么逼出来了"可查。
 if scope_has_stress && (( SCOPE_ABORT == 0 )); then
+  run_state phase verify
   verify_all
 fi
 
@@ -587,14 +558,15 @@ if (( DISK_CONFIRMED == 1 )); then
   DISK_TESTED_LIST="$(printf '%s ' "${DISK_CAND[@]:-}" | sed 's/ $//')"
 fi
 
-cat > "$RUN_DIR/meta.json" <<EOF
+run_state phase report
+cat > "$RUN_DIR/meta.json.tmp" <<EOF
 {
   "klburn_version": "${KLBURN_VERSION:-}",
   "git_commit":     "${GIT_COMMIT:-unknown}",
   "platform_build_id": "${PLATFORM_BUILD_ID:-}",
-  "company_name":   "${COMPANY_NAME:-}",
-  "report_title":   "${REPORT_TITLE:-服务器出厂老化测试报告}",
-  "product_name":   "${PRODUCT_NAME:-KLBurn}",
+  "company_name":   $(jq -Rn --arg text "${COMPANY_NAME:-}" '$text'),
+  "report_title":   $(jq -Rn --arg text "${REPORT_TITLE:-服务器出厂老化测试报告}" '$text'),
+  "product_name":   $(jq -Rn --arg text "${PRODUCT_NAME:-KLBurn}" '$text'),
   "base_os":        "${BASE_OS:-}",
   "build_date":     "${BUILD_DATE:-}",
   "include_nvidia": "${INCLUDE_NVIDIA:-0}",
@@ -641,14 +613,17 @@ cat > "$RUN_DIR/meta.json" <<EOF
   "clock_source":   "${CLOCK_SOURCE:-rtc}"
 }
 EOF
+mv "$RUN_DIR/meta.json.tmp" "$RUN_DIR/meta.json"
+run_state meta "${OPEN_SOURCE_URL:-https://github.com/yiyezq162/KLBurn}" \
+  "${INTERNAL_ATTRIBUTION_TPL:-}" "${INTERNAL_ATTRIBUTION:-}" "${INTERNAL_ATTRIBUTION_EN:-}"
 
 # ---------------------------------------------------------------- 出报告
 section "GENERATING REPORT"
 # 报告 HTML 和原始数据现在都在同一个 MACHINE_TAG 文件夹里（out/ 根目录不再
 # 直接堆散的 .html 文件），所以不需要再额外拷一份到子目录——它本来就在里面。
 if python3 "$KLB_ROOT/report/generate_report.py" \
-     --run-dir "$RUN_DIR" --out "$REPORT_HTML" 2>&1 | tee -a "$MAIN_LOG"; then
-  ok "Report written: $REPORT_HTML"
+     --run-dir "$RUN_DIR" --out "$REPORT_HTML" >>"$MAIN_LOG" 2>&1; then
+  dbg "Report written"
 else
   fail "Report generator failed - raw logs are still in $RUN_DIR/raw/"
 fi
@@ -662,10 +637,10 @@ fi
 # 它失败了绝不能影响上面已经生成好的客户报告，所以单独一条、只警告不中断。
 INTERNAL_HTML="$RAW_DIR/INTERNAL_${MACHINE_TAG}.html"
 if python3 "$KLB_ROOT/report/generate_internal.py" \
-     --run-dir "$RUN_DIR" --out "$INTERNAL_HTML" 2>&1 | tee -a "$MAIN_LOG"; then
-  ok "Internal engineering report: $INTERNAL_HTML"
+     --run-dir "$RUN_DIR" --out "$INTERNAL_HTML" >>"$MAIN_LOG" 2>&1; then
+  dbg "Internal engineering report: $INTERNAL_HTML"
 else
-  warn "Internal engineering report failed (customer report is unaffected)."
+  dbg "Internal engineering report failed (customer report is unaffected)."
 fi
 
 # ---------------------------------------------------------------- 报告转 PDF
@@ -683,7 +658,7 @@ render_pdf() {
   # 一份 120 页的报告实测 9 秒；给到 300 秒是留给慢 CPU 的余量。
   # 转换只读本地文件，不联网（报告本身没有任何外链资源）。
   if timeout 300 weasyprint "$src" "$dst" >/dev/null 2>&1 && [[ -s "$dst" ]]; then
-    ok "$what PDF: $dst"
+    dbg "$what PDF: $dst"
     return 0
   fi
   warn "$what PDF conversion failed - the HTML report is unaffected."
@@ -691,7 +666,7 @@ render_pdf() {
   return 1
 }
 render_pdf "$REPORT_HTML"   "${REPORT_HTML%.html}.pdf"   "Report"   || true
-render_pdf "$INTERNAL_HTML" "${INTERNAL_HTML%.html}.pdf" "Internal" || true
+render_pdf "$INTERNAL_HTML" "${INTERNAL_HTML%.html}.pdf" "Internal" >/dev/null 2>&1 || true
 
 # ---------------------------------------------------------------- 校验清单
 #
@@ -729,6 +704,8 @@ write_checksums() {
   } > "$sums" 2>/dev/null || return 1
   ok "Checksums: $sums ($(( $(count_lines "$sums") - 3 )) files)"
 }
+run_stop_workers telemetry
+run_state finish
 write_checksums || warn "Checksum manifest failed (reports are unaffected)."
 
 sync
@@ -736,6 +713,8 @@ sync
 # 平台私有构建：报告和清单都落到 U 盘之后，把本轮目录传回平台一份。
 # 公开版的盘里没有上传配置，这一行什么都不做（见 lib/network.sh）。
 platform_upload_run "$RUN_DIR" || true
+run_stop_workers
+run_state publish
 
 # ---------------------------------------------------------------- 总结
 # 整机结论只看有没有 FAIL。
@@ -764,14 +743,34 @@ if ! jq -e -s 'length > 0' "$RUN_DIR/results.jsonl" >/dev/null 2>&1; then
   warn "The machine was NOT evaluated. Re-test; do not ship on this report."
 fi
 
-if scope_has_stress; then
+# A successful inventory row is not evidence that the selected burn ran.
+case "$KLB_SCOPE" in
+  cpu|gpu|mem|disk)
+    if [[ "$OVERALL" == PASS ]] && ! jq -es --arg id "stress_$KLB_SCOPE" \
+        'any(.[]; .id == $id and (.status == "PASS" or .status == "WARN"))' "$RUN_DIR/results.jsonl" >/dev/null; then
+      OVERALL="INCOMPLETE"
+    fi
+    ;;
+esac
+
+if [[ "$OVERALL" == INCOMPLETE ]]; then
+  brand_bar "$(panel_width)" "INCOMPLETE"
+elif scope_has_stress; then
   brand_bar "$(panel_width)" "TEST COMPLETE"
 else
   brand_bar "$(panel_width)" "INVENTORY COMPLETE"
 fi
 # 第二个参数是本轮范围：**「仅导出报告」那一档绝不许打绿色 PASS 大字**，
 # 由 verdict_banner 就地换成中性的 INFO（见 lib/ui.sh 那段注释）。
-verdict_banner "$OVERALL" "$KLB_SCOPE"
+if [[ "$OVERALL" == INCOMPLETE ]]; then
+  if ui_is_cjk; then
+    printf '  %s未完成 · 本轮未做该部件老化测试%s\n' "$C_YEL" "$C_RST"
+  else
+    printf '  %sINCOMPLETE - selected component stress test did not run%s\n' "$C_YEL" "$C_RST"
+  fi
+else
+  verdict_banner "$OVERALL" "$KLB_SCOPE"
+fi
 
 # 大字之后再说一次原因：这个 FAIL 说的是"这轮测试作废"，不是"这台机器坏了"。
 # 只在上面 warn 一次的话，出报告那几行一滚就看不见了，现场会照着 FAIL 去查硬件。
@@ -787,18 +786,12 @@ printf '  Serial      : %s\n' "$SERIAL"
 # 范围排在档位前面：这一屏经常被拍照发群里，"测了什么"比"测了多久"要紧得多。
 printf '  Scope       : %s\n' "$(scope_label "$KLB_SCOPE")"
 printf '  Profile     : %s (%s)\n' "$DURATION_PROFILE" "$(fmt_dur "$TEST_ELAPSED")"
-printf '  Report      : %s\n' "$REPORT_HTML"
-[[ -s "${REPORT_HTML%.html}.pdf" ]] && printf '  Report (PDF): %s\n' "${REPORT_HTML%.html}.pdf"
-printf '  Raw data    : %s/\n' "$RUN_DIR"
-# 屏幕上明确区分这两份，免得现场把内部那份一起发出去
-printf '  %sInternal    : raw/INTERNAL_%s.html  (engineering copy - do NOT send out)%s\n' \
-  "$C_YEL" "$MACHINE_TAG" "$C_RST"
+report_saved_line "$REPORT_HTML"
 if [[ "${DATA_OK:-0}" == "1" ]]; then
   printf '  Storage     : %sUSB stick, folder  out\\  - safe to power off%s\n' "$C_GRN" "$C_RST"
 else
   printf '  Storage     : %s/tmp ONLY - COPY IT OUT BEFORE POWER OFF%s\n' "$C_RED$C_BLD" "$C_RST"
 fi
-platform_upload_line
 hr
 printf '\n'
 # 二十几行状态，黑白一片时要逐行读才找得到那条 FAIL。上色之后一眼就跳出来。

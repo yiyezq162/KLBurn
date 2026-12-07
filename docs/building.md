@@ -206,10 +206,16 @@ KLBURN_MEM_BURN_SECONDS=600 sudo -E ./build/build-iso.sh --edition mem
 令牌不进 `config.sh`、`klburn.conf` 和任何报告，只有构建编号进
 `PLATFORM_BUILD_ID`。公开源码和 GitHub 发布的盘没有这个文件，不发任何网络请求。
 
-盘上的行为：报告和校验清单落到 U 盘之后，逐口 DHCP，把**本轮这一个目录**
-打成 tar.gz 分块传到门户（`/api/ingest/uploads`），不补传以前的轮次。传不上
-只在收尾屏写一行原因，不影响结论、不写进 `results.jsonl`。令牌只能往构建者
-自己的日志空间里传，看不到也删不了任何东西；在门户构建卡片上可随时停用。
+联网启用后按运行 UUID 建立会话、上传有序事件并续传冻结的归档。工程人员可查看
+U 盘上的 outbox 和日志。收到匹配的归档回执后删除待传包。构建署名来自品牌
+`display_name`，与上传开关独立；公开与定制构建均保留开源项目地址。
+
+两版都从 Noble 软件源安装 `fonts-noto-cjk`、`fbterm`，离线构建需提前缓存相应 deb。
+`KLBURN_LANG=zh|en` 控制现场语言。发行前分别在两版 rootfs 运行
+`tests/check-firmware.sh --rootfs <目录>`；宿主机需安装 fontconfig 和 python3-fonttools。
+守卫检查目标字体族和 TTC 字面，并以 ASCII 和汉字的实际字形宽度验证 2:1。
+完整 QEMU 验收分两轮：`--stage full --scope full` 验被动磁盘；
+`--stage full --disk-stress` 验 disk 双确认和空白盘真实写入。
 
 ---
 

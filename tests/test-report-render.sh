@@ -29,6 +29,7 @@ has()    { grep -qF -- "$2" "$1" && ok "报告含「$2」：$3" || bad "报告�
 has_no() { grep -qF -- "$2" "$1" && bad "报告不应出现「$2」：$3" || ok "报告不含「$2」：$3"; }
 # 和其它套件同名同签名：check <说明> <期望> <实际>
 check()  { [[ "$2" == "$3" ]] && ok "$1" || bad "$1（期望 [$2] 实际 [$3]）"; }
+sed_i()  { if [[ "$(uname -s)" == "Darwin" ]]; then sed -i '' "$@"; else sed -i "$@"; fi; }
 
 # 打错断言函数名（比如把 has_no 写成别的套件里才有的 check）不能静悄悄地过去。
 # 本脚本不开 set -e，`check: command not found` 只往 stderr 打一行就没了，
@@ -508,9 +509,9 @@ echo "=== 真跑了硬盘压测：一项都不许少 ==="
 # 反过来那一半。跑过就是实打实的工作量，藏了反而亏。
 RD2="$TMP/run-disktested"
 cp -r "$RD" "$RD2"
-sed -i 's/"disk_confirmed": 0/"disk_confirmed": 1/'   "$RD2/meta.json"
-sed -i 's/"disk_secs": 0/"disk_secs": 600/'           "$RD2/meta.json"
-sed -i 's/{"id":"stress_disk","name":"硬盘压力测试","status":"SKIP","detail":"[^"]*"/{"id":"stress_disk","name":"硬盘压力测试","status":"PASS","detail":"顺序写与随机读写各 5 分钟，无 I\/O 错误"/' \
+sed_i 's/"disk_confirmed": 0/"disk_confirmed": 1/'   "$RD2/meta.json"
+sed_i 's/"disk_secs": 0/"disk_secs": 600/'           "$RD2/meta.json"
+sed_i 's/{"id":"stress_disk","name":"硬盘压力测试","status":"SKIP","detail":"[^"]*"/{"id":"stress_disk","name":"硬盘压力测试","status":"PASS","detail":"顺序写与随机读写各 5 分钟，无 I\/O 错误"/' \
        "$RD2/results.jsonl"
 OUT2="$TMP/report-disktested.html"
 if python3 "$GEN" --run-dir "$RD2" --out "$OUT2" >/dev/null 2>&1; then
@@ -531,7 +532,7 @@ echo "=== 藏归藏，坏盘一条都不许藏（这是整个改动唯一不能�
 # 比留着一行 SKIP 惹客户问一句严重得多。
 RD3="$TMP/run-smartfail"
 cp -r "$RD" "$RD3"
-sed -i 's/{"id":"verify_smart","name":"硬盘 SMART 复查","status":"PASS","detail":"[^"]*"/{"id":"verify_smart","name":"硬盘 SMART 复查","status":"FAIL","detail":"\/dev\/sda 压测后新增重映射扇区 0->8"/' \
+sed_i 's/{"id":"verify_smart","name":"硬盘 SMART 复查","status":"PASS","detail":"[^"]*"/{"id":"verify_smart","name":"硬盘 SMART 复查","status":"FAIL","detail":"\/dev\/sda 压测后新增重映射扇区 0->8"/' \
        "$RD3/results.jsonl"
 OUT3="$TMP/report-smartfail.html"
 if python3 "$GEN" --run-dir "$RD3" --out "$OUT3" >/dev/null 2>&1; then
@@ -594,7 +595,7 @@ has_no "$OUT" "供日后追溯"    "连它的文案也不该出现在交付报�
 has_no "$OUT" "主板/BIOS/CPU/内存信息采集完成" "PASS 的采集行没话可说，不进报告"
 RD4="$TMP/run-collectfail"
 cp -r "$RD" "$RD4"
-sed -i 's/{"id":"collect_system","name":"硬件信息采集","status":"PASS","detail":"[^"]*"/{"id":"collect_system","name":"硬件信息采集","status":"FAIL","detail":"未能读取主板 BIOS 记录的硬件信息"/' \
+sed_i 's/{"id":"collect_system","name":"硬件信息采集","status":"PASS","detail":"[^"]*"/{"id":"collect_system","name":"硬件信息采集","status":"FAIL","detail":"未能读取主板 BIOS 记录的硬件信息"/' \
        "$RD4/results.jsonl"
 OUT4="$TMP/report-collectfail.html"
 if python3 "$GEN" --run-dir "$RD4" --out "$OUT4" >/dev/null 2>&1; then
@@ -732,9 +733,9 @@ PY
 # 光 grep "正常" 两列都命中，等于没断言。
 check_eq() { [[ "$2" == "$3" ]] && ok "$1" || bad "$1（期望 $2，实际 $3）"; }
 check_eq "PS1 只置了 Presence detected -> 交流输入那格是「正常」" \
-         "1" "$(grep -o '<td>正常</td>' "$PSUSEC" | wc -l)"
+         "1" "$(grep -o '<td>正常</td>' "$PSUSEC" | wc -l | tr -d ' ')"
 check_eq "PS2 明写 AC lost -> 交流输入那格是「未接入」" \
-         "1" "$(grep -o '<td>未接入</td>' "$PSUSEC" | wc -l)"
+         "1" "$(grep -o '<td>未接入</td>' "$PSUSEC" | wc -l | tr -d ' ')"
 
 echo
 echo "=== 网卡：固件版本那一格不许长得像一条路径 ==="
@@ -1110,7 +1111,7 @@ check "本 fixture 该藏起来的正好四条（stress_disk + verify_smart + co
 
 check "报告里的判定条数 = results.jsonl 条数 - 故意藏起来的（吞一条 = 那项结论凭空消失）" \
       "$(( $(grep -c . "$RD/results.jsonl") - n_hidden ))" \
-      "$(cnt "$OUT" '<div class="result-row r-[A-Z]+"')"
+      "$(cnt "$OUT" 'class="result-row r-[A-Z]+"')"
 
 # ④ 逐状态也要对得上，不能"总数对了但状态串了"
 for st in PASS FAIL SKIP WARN; do
@@ -1129,7 +1130,7 @@ for st in PASS FAIL SKIP WARN; do
          "$RD/results.jsonl" || true)"
     want=$(( want - h ))
   fi
-  got="$(cnt "$OUT" "<div class=\"result-row r-$st\"")"
+  got="$(cnt "$OUT" "class=\"result-row r-$st\"")"
   check "$st 的条数要和 results.jsonl 对得上（扣掉故意藏的）" "$want" "$got"
 done
 
@@ -1141,7 +1142,7 @@ if [[ -f "$OUT2" ]]; then
              - $(grep -cE "$INTERNAL_RE" "$RD2/results.jsonl" || true) \
              - $(grep -cE "$SELF_RE" "$RD2/results.jsonl" || true) \
              - $(grep -cE "$COLLECT_RE" "$RD2/results.jsonl" || true) ))" \
-        "$(cnt "$OUT2" '<div class="result-row r-[A-Z]+"')"
+        "$(cnt "$OUT2" 'class="result-row r-[A-Z]+"')"
 fi
 
 # ⑤ 整机结论大字有且只有一个（多一个 = 页面上自相矛盾）
@@ -1262,7 +1263,7 @@ check "分成三节之后，判定总条数一条都不许少" \
            - $(grep -cE "$SELF_RE" "$RDA/results.jsonl" || true) \
            - $(grep -cE "$COLLECT_RE" "$RDA/results.jsonl" || true) \
            - $(grep -cE "$HIDE_RE" "$RDA/results.jsonl" || true) ))" \
-      "$(cnt "$OUTA" '<div class="result-row r-[A-Z]+"')"
+      "$(cnt "$OUTA" 'class="result-row r-[A-Z]+"')"
 # 性能数字**不参与**整机结论 —— 基准项永远不会是 FAIL/WARN。
 #
 # ⚠️ 这一条以前是拿上面那份 fixture 的 results.jsonl 自己去数的，而那份 jsonl
@@ -1842,9 +1843,10 @@ echo "=== 转 PDF：三条只有转出来才露馅的规则 ==="
 
 # 先在源码层面钉住三条规则在（weasyprint 不在时这三条也照跑）
 CSSSRC="$(python3 - "$GEN" <<'EOF'
-import io, re, sys
-src = io.open(sys.argv[1], encoding='utf-8').read()
-m = re.search(r'@media print\{.*?\n\}', src, re.S)
+import os, re, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(sys.argv[1])))
+import generate_report
+m = re.search(r'@media print\{.*?\n\}', generate_report.CSS, re.S)
 print(m.group(0) if m else '')
 EOF
 )"
@@ -1854,6 +1856,14 @@ check "打印样式里 pre 要换行（否则长行冲出页面、右边被切�
       "$(printf '%s' "$CSSSRC" | grep -c 'white-space:pre-wrap' || true)"
 check "打印样式里判定行不能用 flex（否则徽章/名称/详情叠印）" "1" \
       "$(printf '%s' "$CSSSRC" | grep -c '\.result-row{display:block}' || true)"
+# 4.03pt 右溢出回归：WeasyPrint 61 不实现 flex 收缩/gap，封面二维码卡按 max-content
+# 排布时 URL 会把页面右边界顶穿。打印样式必须收紧卡片并允许 URL 任意断行。
+check "打印样式里二维码卡要能收窄且不留 max-content 宽度（max-width + min-width:0）" "1" \
+      "$(printf '%s' "$CSSSRC" | grep -c '\.r1-qr-card{flex:0 1 auto;min-width:0;max-width:172px' || true)"
+check "打印样式里分享 URL 必须允许任意断行（overflow-wrap:anywhere / word-break:break-all）" "1" \
+      "$(printf '%s' "$CSSSRC" | tr '\n' ' ' | grep -Ec '\.r1-share-pill[^{]*\{[^}]*(overflow-wrap:anywhere|word-break:break-all)' || true)"
+check "打印样式里二维码 SVG 收窄到 44px（给 URL 让出横向空间）" "1" \
+      "$(printf '%s' "$CSSSRC" | grep -c '\.qr-svg{width:44px;height:44px}' || true)"
 
 # 再真转一次。没装 weasyprint 就跳过——盘里有，开发机上不一定有，
 # 而"这台机器没装工具"绝不能当成代码有问题（§2-2 的同款道理）。
@@ -1884,6 +1894,316 @@ if command -v weasyprint >/dev/null 2>&1 && command -v pdfinfo >/dev/null 2>&1; 
 else
   printf '  \033[33m--\033[0m   跳过真转 PDF 那两条（本机没装 weasyprint/pdfinfo）\n'
 fi
+
+# ================================================================
+echo
+echo "=== 2.0.0 Phase 2：R1 深色抬头 / QR / 开源署名 / /psn/ / 139-run 富化 / AI-safe JSON / 双语 ==="
+P2="$TMP/run-phase2"
+mkdir -p "$P2/raw/smart-pre" "$P2/raw/smart-post"
+cat > "$P2/meta.json" <<'EOF'
+{
+  "klburn_version": "2.0.0",
+  "git_commit": "deadbeef",
+  "company_name": "演示实验室",
+  "display_name": "演示实验室",
+  "internal_attribution": "由 演示实验室 构建",
+  "internal_attribution_en": "Built by 演示实验室",
+  "open_source_url": "https://github.com/yiyezq162/KLBurn",
+  "report_title": "服务器出厂老化测试报告",
+  "scope": "full",
+  "profile": "STANDARD",
+  "planned_secs": 1800,
+  "elapsed_secs": 1800,
+  "start_time": "",
+  "end_time": "",
+  "clock_quality": "invalid",
+  "clock_synced": 0,
+  "clock_suspect": 1,
+  "share_url": "https://portal.example.invalid/s/demo-token-200"
+}
+EOF
+cat > "$P2/results.jsonl" <<'EOF'
+{"id":"stress_cpu","name":"CPU 压力测试","status":"PASS","detail":"全核满载通过","ref":"","time":""}
+{"id":"stress_gpu","name":"显卡压力测试","status":"FAIL","detail":"压测期间检测到显卡硬件错误（XID 119）","ref":"raw/gpu-delta.txt","time":""}
+EOF
+: > "$P2/metrics.jsonl"
+cat > "$P2/sys_metrics.csv" <<'EOF'
+time,phase,cpu_temp_c,cpu_freq_mhz,load1,mem_used_mb,mem_total_mb,cpu_power_w,cpu_pkg_temps
+,burn,65,3000,32.0,64000,131072,220,63;65
+,burn,68,3010,33.0,65000,131072,230,66;68
+EOF
+cat > "$P2/raw/dmidecode-system.txt" <<'EOF'
+System Information
+	Manufacturer: Demo Corp
+	Product Name: Demo Server X2
+	Serial Number: /psn/
+Base Board Information
+	Manufacturer: Demo Corp
+	Product Name: Demo Board
+	Serial Number: Not Specified
+BIOS Information
+	Vendor: AMI
+	Version: 2.0
+EOF
+mkdir -p "$P2/raw/deep" "$P2/raw/nic"
+cat > "$P2/raw/deep/ipmi-lan.txt" <<'EOF'
+IP Address              : 10.20.30.40
+EOF
+cat > "$P2/raw/nic-summary.txt" <<'EOF'
+===== eno1 =====
+MAC : 02:00:00:00:00:11
+EOF
+printf 'driver: ixgbe\nmodel: Intel 82599ES\nbus-info: 0000:18:00.0\n' > "$P2/raw/nic/eno1-driver.txt"
+printf 'Link detected: yes\nSpeed: 10000Mb/s\nDuplex: Full\n' > "$P2/raw/nic/eno1-ethtool.txt"
+cat > "$P2/raw/lsblk.json" <<'EOF'
+{"blockdevices":[{"name":"nvme0n1","path":"/dev/nvme0n1","size":1920383410176,"type":"disk","rota":false,"tran":"nvme","model":"Demo NVMe","rev":"REV99"}]}
+EOF
+cat > "$P2/raw/lspci.txt" <<'EOF'
+3b:00.0 RAID bus controller: Broadcom / LSI MegaRAID 9560-16i [1000:00e6]
+EOF
+cat > "$P2/raw/lspci-vv.txt" <<'EOF'
+3b:00.0 RAID bus controller: Broadcom / LSI MegaRAID 9560-16i
+	Capabilities: [d0] Vital Product Data
+		[SN] Serial number: VPD-RAID-8899
+
+41:00.0 3D controller: NVIDIA Corporation AD102 [GeForce RTX 4090]
+	LnkCap: Port #0, Speed 16GT/s, Width x16
+	LnkSta: Speed 16GT/s, Width x16
+EOF
+cat > "$P2/raw/bert-boot.txt" <<'EOF'
+BERT: 1 historical firmware boot error entry detected
+EOF
+cat > "$P2/raw/dmidecode-cpu.txt" <<'EOF'
+Processor Information
+	Socket Designation: CPU0
+	Manufacturer: AMD
+	Version: AMD EPYC 9654
+	Core Count: 96
+	Thread Count: 192
+	Status: Populated, Enabled
+EOF
+cat > "$P2/raw/inventory.json" <<'EOF'
+{
+  "psu": [{"slot": "PS1", "manufacturer": "Delta", "model": "DPS-1300AB", "serial": "PS-DEMO-01"}],
+  "cpu_power_limits": [{"socket": 0, "watts": 360, "tdp_w": 360}]
+}
+EOF
+cat > "$P2/raw/gpu-lspci.txt" <<'EOF'
+0000:41:00.0 3D controller: NVIDIA Corporation AD102 [GeForce RTX 4090] [10de:2684]
+EOF
+cat > "$P2/raw/gpu-delta.txt" <<'EOF'
+NVRM: Xid (PCI:0000:41:00): 119, GSP RPC timeout
+EOF
+
+P2ZH="$TMP/p2-zh.html"
+P2EN="$TMP/p2-en.html"
+python3 "$GEN" --run-dir "$P2" --out "$P2ZH" --lang zh >/dev/null 2>&1
+python3 "$GEN" --run-dir "$P2" --out "$P2EN" --lang en >/dev/null 2>&1
+
+has    "$P2ZH" 'class="r1-header"'                        "R1 Obsidian Slate 深色抬头"
+has    "$P2ZH" 'class="qr-box"'                           "有 share_url 时内嵌离线 SVG 二维码"
+has    "$P2ZH" 'class="r1-share-pill"'                    "有 share_url 时显示磨砂在线报告链接"
+has    "$P2ZH" "项目开源地址："                            "中文页脚左侧包含开源地址标签"
+has    "$P2ZH" "https://github.com/yiyezq162/KLBurn"      "页脚包含开源地址"
+has    "$P2ZH" "由 演示实验室 构建 · 报告版本 2.0.0"       "中文页脚右侧包含定制构建署名与报告版本"
+has    "$P2ZH" "DPS-1300AB"                               "139-run 富化：inventory.json 电源 FRU 型号"
+has    "$P2ZH" "360 W"                                    "139-run 富化：CPU 功耗墙/TDP"
+has    "$P2ZH" "10.20.30.40"                              "139-run 富化：BMC IP"
+has    "$P2ZH" "02:00:00:00:00:11"                        "139-run 富化：NIC MAC 列"
+has    "$P2ZH" "REV99"                                    "139-run 富化：硬盘固件 3 级回退 (lsblk rev)"
+has    "$P2ZH" "VPD-RAID-8899"                            "139-run 富化：RAID VPD 序列号回退"
+has    "$P2ZH" "16GT/s x16"                               "139-run 富化：未绑驱动 GPU 提取 lspci-vv 链路"
+has    "$P2ZH" "驱动未识别"                               "139-run 富化：未绑驱动 GPU 显示驱动未识别"
+has    "$P2ZH" "固件历史错误记录（BERT）"                  "139-run 富化：BERT 渲染为 WARN"
+has    "$P2ZH" "主板时钟未校准，记录时间仅供参考"          "无效 RTC 时抬头显示提醒"
+has    "$P2ZH" "stroke-dasharray=\"3,3\""                 "SVG 曲线升级为虚线网格"
+has    "$P2ZH" "<circle "                                 "SVG 曲线带峰值标注点"
+has_no "$P2ZH" "/psn/"                                    "/psn/ 占位符被清洗不进报告"
+check  "客户报告零外链 src/href" "0" "$(grep -coE '(src|href)="https?://' "$P2ZH" || true)"
+check  "客户报告零死 .txt 链接" "0" "$(grep -coE 'href="[^"]*\.txt"' "$P2ZH" || true)"
+has    "$P2ZH" 'id="klburn-report-data"'                  "内嵌 sanitized JSON 脚本块 (klburn-report-data)"
+
+has    "$P2EN" "Hardware Inventory"                       "英文版章节标题正确翻译"
+has    "$P2EN" "Open Source:"                             "英文页脚左侧包含 Open Source"
+has    "$P2EN" "Built by 演示实验室 · Report Version 2.0.0" "英文页脚右侧包含英文署名与版本"
+has    "$P2EN" "Motherboard clock unsynced"               "英文版无效 RTC 抬头提醒"
+has_no "$P2EN" "/psn/"                                    "英文版同样清洗 /psn/"
+check  "英文报告零外链 src/href" "0" "$(grep -coE '(src|href)="https?://' "$P2EN" || true)"
+# 双语 FORBIDDEN 守卫（剥除 <pre> 原始日志块后，zh/en 均零内部/工具词）
+check "双语客户报告（剥除 pre 后）零 FORBIDDEN 泄漏" "OK" "$(python3 - "$P2ZH" "$P2EN" <<'PYEOF'
+import re, sys
+bad_re = re.compile(r"deadbeef|smartctl|storcli|dmidecode|lspci|lsblk|ipmitool|nvidia-smi|weasyprint|通电时间|已用寿命|power-on hours|wear level|internal report|内部报告", re.I)
+for p in sys.argv[1:]:
+    txt = open(p, encoding="utf-8").read()
+    body = re.sub(r"<pre\b[^>]*>.*?</pre>", "", txt, flags=re.S | re.I)
+    m = bad_re.search(body)
+    assert not m, f"FORBIDDEN hit in {p}: {m.group(0)}"
+print("OK")
+PYEOF
+)"
+
+# 验证 customer_report.json 封闭契约（与 Portal customer.go 同口径）
+check "customer_report.json 落盘且符合封闭契约" "OK" "$(python3 - "$P2/customer_report.json" <<'PYEOF'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert set(d.keys()) == {"schema_version", "edition", "scope", "verdict", "hardware", "checks"}
+assert d["schema_version"] == 2 and d["edition"] == "full" and d["scope"] == "full" and d["verdict"] == "FAIL"
+assert all(h["kind"] in {"system","cpu","memory","disk","raid","network","gpu","psu"} for h in d["hardware"])
+assert all(set(h.keys()) <= {"kind","model","count","capacity_bytes"} for h in d["hardware"])
+assert all(c["status"] in {"PASS","FAIL","WARN","SKIP"} for c in d["checks"])
+s = json.dumps(d)
+for bad in ("deadbeef", "/psn/", "PS-DEMO-01", "smartctl", "gpu-delta"):
+    assert bad not in s, f"leaked {bad}"
+print("OK")
+PYEOF
+)"
+
+# 成对回归：clock_quality 为 synced / rtc / valid 时绝不出现时钟未校准提醒；
+# 仅 invalid / clock_suspect=1 时才显示提醒。
+for cq in synced rtc valid; do
+  P2OK="$TMP/run-cq-$cq"
+  cp -r "$P2" "$P2OK"
+  python3 - "$P2OK/meta.json" "$cq" <<'PYEOF'
+import json, sys
+p, q = sys.argv[1], sys.argv[2]
+m = json.load(open(p, encoding="utf-8"))
+m["clock_quality"] = q
+m["clock_suspect"] = 0
+m["start_time"] = "2026-12-07 12:30:00"
+m["end_time"] = "2026-12-07 13:00:00"
+json.dump(m, open(p, "w", encoding="utf-8"), ensure_ascii=False)
+PYEOF
+  OOK="$TMP/p2-cq-$cq.html"
+  python3 "$GEN" --run-dir "$P2OK" --out "$OOK" --lang zh >/dev/null 2>&1
+  has_no "$OOK" 'class="r1-rtc-note"'          "clock_quality=$cq 不得显示抬头时钟告警"
+  has_no "$OOK" "主板时钟未校准，记录时间仅供参考" "clock_quality=$cq 不得出现未校准文案"
+done
+
+P2SUS="$TMP/run-cq-suspect"
+cp -r "$P2" "$P2SUS"
+python3 - "$P2SUS/meta.json" <<'PYEOF'
+import json, sys
+p = sys.argv[1]
+m = json.load(open(p, encoding="utf-8"))
+m.pop("clock_quality", None)
+m["clock_suspect"] = 1
+m["start_time"] = "2020-01-01 00:00:00"
+m["end_time"] = "2020-01-01 00:30:00"
+json.dump(m, open(p, "w", encoding="utf-8"), ensure_ascii=False)
+PYEOF
+OSUS="$TMP/p2-cq-suspect.html"
+python3 "$GEN" --run-dir "$P2SUS" --out "$OSUS" --lang zh >/dev/null 2>&1
+has "$OSUS" 'class="r1-rtc-note"' "旧版 clock_suspect=1 仍显示抬头时钟告警"
+
+echo
+echo "=== R1 视觉守卫：Hero 融合 Verdict+QR、摘要条、4格 KPI、1.5px 下划线 h2、浅色高对比表头 ==="
+MEMGEN="$ROOT/rootfs/opt/klburn/report/generate_mem_report.py"
+INTGEN="$ROOT/rootfs/opt/klburn/report/generate_internal.py"
+P2MEM="$TMP/p2-mem.html"
+P2INT="$TMP/p2-int.html"
+python3 "$MEMGEN" --run-dir "$P2" --out "$P2MEM" --lang zh >/dev/null 2>&1
+python3 "$INTGEN" --run-dir "$P2" --out "$P2INT" >/dev/null 2>&1
+
+check "R1 全量/英文/内存/内部四份报告均符合新版 R1 编辑规范（仅 Hero 深色、#F1F5F9 表头、结构化检验表）" "OK" "$(python3 - "$P2ZH" "$P2EN" "$P2MEM" "$P2INT" <<'PYEOF'
+import re, sys
+for idx, p in enumerate(sys.argv[1:]):
+    txt = open(p, encoding="utf-8").read()
+    m_style = re.search(r"<style>(.*?)</style>", txt, re.S)
+    assert m_style, f"missing <style> in {p}"
+    css = m_style.group(1)
+    assert re.search(r"header\.r1-header\{[^}]*#0f172a", css, re.I), f"hero missing #0f172a in {p}"
+    m_th = re.search(r"(?:thead\s+th\s*,\s*th|th)\{([^}]*)\}", css, re.I)
+    assert m_th, f"missing th rule in {p}"
+    th_body = m_th.group(1).lower()
+    assert "#f1f5f9" in th_body, f"th missing #f1f5f9 bg in {p}: {th_body}"
+    assert "#1e293b" in th_body, f"th missing #1e293b text in {p}: {th_body}"
+    assert "#94a3b8" in th_body, f"th missing #94a3b8 bottom rule in {p}: {th_body}"
+    assert "slate-900" not in th_body and "#0f172a" not in th_body, f"dark th leaked in {p}: {th_body}"
+    # Ensure h2 has editorial 1.5px #0f172a underline and NO legacy blue gradient
+    m_h2 = re.search(r"\nh2\{([^}]*)\}", css, re.I)
+    assert m_h2 and "1.5px solid #0f172a" in m_h2.group(1).lower(), f"h2 missing 1.5px #0f172a underline in {p}"
+    assert "linear-gradient" not in m_h2.group(1).lower(), f"legacy gradient left on h2 in {p}"
+    # Ensure NO non-hero rule sets dark #0f172a / var(--slate-900) background
+    css_no_hero = re.sub(r"header\.r1-header\{[^}]*\}", "", css, flags=re.S | re.I)
+    assert not re.search(r"background\s*:[^;{}]*(#0f172a|var\(--slate-900\))", css_no_hero, re.I), \
+        f"non-hero dark #0f172a background leaked in {p}"
+    # Integrated verdict inside header.r1-header
+    m_hdr = re.search(r'<header class="r1-header">(.*?)</header>', txt, re.S)
+    assert m_hdr and 'class="verdict ' in m_hdr.group(1), f"verdict not integrated inside hero in {p}"
+    if idx < 3:
+        assert 'class="r1-summary-strip"' in txt, f"missing summary strip in {p}"
+        assert 'class="r1-kpi-grid"' in txt, f"missing 4-tile KPI grid in {p}"
+        assert 'class="check-table"' in txt, f"missing structured check-table in {p}"
+print("OK")
+PYEOF
+)"
+
+echo
+echo "=== 4-Tile 存储 KPI 混合硬盘类型汇总（2× NVMe + 4× SATA / SAS 混插 / 未知接口回退）==="
+P2MIX="$TMP/run-mixed-disks"
+cp -r "$P2" "$P2MIX"
+mkdir -p "$P2MIX/raw/smart-pre" "$P2MIX/raw/smart-post"
+cat > "$P2MIX/raw/lsblk.json" <<'EOF'
+{"blockdevices":[
+  {"name":"nvme0n1","path":"/dev/nvme0n1","size":1920383410176,"type":"disk","rota":false,"tran":"nvme","model":"Samsung PM9A3"},
+  {"name":"nvme1n1","path":"/dev/nvme1n1","size":1920383410176,"type":"disk","rota":false,"tran":"nvme","model":"Samsung PM9A3"},
+  {"name":"sda","path":"/dev/sda","size":4000787030016,"type":"disk","rota":true,"tran":"sata","model":"ST4000NM000A"},
+  {"name":"sdb","path":"/dev/sdb","size":4000787030016,"type":"disk","rota":true,"tran":"sata","model":"ST4000NM000A"},
+  {"name":"sdc","path":"/dev/sdc","size":4000787030016,"type":"disk","rota":true,"tran":"sata","model":"ST4000NM000A"},
+  {"name":"sdd","path":"/dev/sdd","size":4000787030016,"type":"disk","rota":true,"tran":"sata","model":"ST4000NM000A"}
+]}
+EOF
+for d in nvme0n1 nvme1n1 sda sdb sdc sdd; do
+  printf '{"model":"Demo","temperature_c":35,"smart_passed":true}\n' > "$P2MIX/raw/smart-pre/$d.norm.json"
+done
+P2MIX_ZH="$TMP/p2-mix-zh.html"
+P2MIX_EN="$TMP/p2-mix-en.html"
+python3 "$GEN" --run-dir "$P2MIX" --out "$P2MIX_ZH" --lang zh >/dev/null 2>&1
+python3 "$GEN" --run-dir "$P2MIX" --out "$P2MIX_EN" --lang en >/dev/null 2>&1
+has    "$P2MIX_ZH" '<div class="r1-kpi-val">2× NVMe + 4× SATA</div>' "中文 4-tile 存储 KPI 精确汇总 2× NVMe + 4× SATA"
+has    "$P2MIX_ZH" 'SMART 正常'                                       "中文 4-tile 存储 KPI 副文案显示 SMART 正常"
+has_no "$P2MIX_ZH" '<div class="r1-kpi-val">6 块硬盘</div>'           "中文 4-tile 存储 KPI 不再退化为笼统的 6 块硬盘"
+has    "$P2MIX_EN" '<div class="r1-kpi-val">2× NVMe + 4× SATA</div>' "英文 4-tile 存储 KPI 精确汇总 2× NVMe + 4× SATA"
+has    "$P2MIX_EN" 'SMART OK'                                         "英文 4-tile 存储 KPI 副文案显示 SMART OK"
+
+# 3 类型混插（NVMe + SAS + SATA）且含 1 块 SMART 异常盘
+P2MIX3="$TMP/run-mixed-disks-3"
+cp -r "$P2MIX" "$P2MIX3"
+cat > "$P2MIX3/raw/lsblk.json" <<'EOF'
+{"blockdevices":[
+  {"name":"nvme0n1","path":"/dev/nvme0n1","size":1920383410176,"type":"disk","rota":false,"tran":"nvme","model":"Samsung PM9A3"},
+  {"name":"nvme1n1","path":"/dev/nvme1n1","size":1920383410176,"type":"disk","rota":false,"tran":"nvme","model":"Samsung PM9A3"},
+  {"name":"sda","path":"/dev/sda","size":2400476553216,"type":"disk","rota":true,"tran":"sas","model":"ST2400MM0129"},
+  {"name":"sdb","path":"/dev/sdb","size":4000787030016,"type":"disk","rota":true,"tran":"sata","model":"ST4000NM000A"},
+  {"name":"sdc","path":"/dev/sdc","size":4000787030016,"type":"disk","rota":true,"tran":"sata","model":"ST4000NM000A"}
+]}
+EOF
+printf '{"model":"ST2400MM0129","temperature_c":42,"smart_passed":false}\n' > "$P2MIX3/raw/smart-pre/sda.norm.json"
+P2MIX3_ZH="$TMP/p2-mix3-zh.html"
+P2MIX3_EN="$TMP/p2-mix3-en.html"
+python3 "$GEN" --run-dir "$P2MIX3" --out "$P2MIX3_ZH" --lang zh >/dev/null 2>&1
+python3 "$GEN" --run-dir "$P2MIX3" --out "$P2MIX3_EN" --lang en >/dev/null 2>&1
+has "$P2MIX3_ZH" '<div class="r1-kpi-val">2× NVMe + 1× SAS + 2× SATA</div>' "中文 3 类型混插按 NVMe/SAS/SATA 顺序汇总"
+has "$P2MIX3_ZH" 'SMART 1 块异常'                                            "中文 4-tile 存储 KPI 反映 1 块 SMART 异常"
+has "$P2MIX3_EN" '<div class="r1-kpi-val">2× NVMe + 1× SAS + 2× SATA</div>' "英文 3 类型混插按 NVMe/SAS/SATA 顺序汇总"
+has "$P2MIX3_EN" 'SMART 1 Fault'                                             "英文 4-tile 存储 KPI 反映 SMART 1 Fault"
+
+# 纯未知接口（virtio vda/vdb/vdc）回退到通用盘数文案
+P2GEN="$TMP/run-generic-disks"
+cp -r "$P2" "$P2GEN"
+cat > "$P2GEN/raw/lsblk.json" <<'EOF'
+{"blockdevices":[
+  {"name":"vda","path":"/dev/vda","size":107374182400,"type":"disk","rota":false,"tran":"virtio","model":"VirtIO Block"},
+  {"name":"vdb","path":"/dev/vdb","size":107374182400,"type":"disk","rota":false,"tran":"virtio","model":"VirtIO Block"},
+  {"name":"vdc","path":"/dev/vdc","size":107374182400,"type":"disk","rota":false,"tran":"virtio","model":"VirtIO Block"}
+]}
+EOF
+P2GEN_ZH="$TMP/p2-gen-zh.html"
+P2GEN_EN="$TMP/p2-gen-en.html"
+python3 "$GEN" --run-dir "$P2GEN" --out "$P2GEN_ZH" --lang zh >/dev/null 2>&1
+python3 "$GEN" --run-dir "$P2GEN" --out "$P2GEN_EN" --lang en >/dev/null 2>&1
+has "$P2GEN_ZH" '<div class="r1-kpi-val">3 块硬盘</div>' "中文纯未知接口盘优雅回退为 3 块硬盘"
+has "$P2GEN_EN" '<div class="r1-kpi-val">3× Disk</div>'  "英文纯未知接口盘优雅回退为 3× Disk"
 
 # ================================================================
 echo

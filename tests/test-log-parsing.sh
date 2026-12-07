@@ -202,8 +202,10 @@ cat > "$TMP/nvrm-unsupported.txt" <<'EOF'
 EOF
 
 cat > "$TMP/nvrm-open-unsupported.txt" <<'EOF'
-[   10.100] NVRM: The NVIDIA GPU 0000:01:00.0 (PCI ID: 10de:1b06)
+[   10.100] NVRM: The NVIDIA GPU 0000:c9:00.0 (PCI ID: 10de:1b06)
 [   10.100] NVRM: installed in this system is not supported by open nvidia.ko.
+[   10.101] NVRM: The NVIDIA GPU 0000:ca:00.0 (PCI ID: 10de:1b06)
+[   10.101] NVRM: installed in this system is not supported by open nvidia.ko.
 EOF
 
 cat > "$TMP/nvrm-none.txt" <<'EOF'
@@ -221,7 +223,7 @@ EOF
 
 check "驱动版本不支持这张卡 -> 认出是不匹配" "1" \
       "$(gpu_scan_driver_mismatch "$TMP/nvrm-unsupported.txt" | grep -c 'not supported by the NVIDIA')"
-check "open 模块不支持这张卡 -> 也算不匹配" "1" \
+check "open 模块不支持这张卡 -> 也算不匹配" "2" \
       "$(gpu_scan_driver_mismatch "$TMP/nvrm-open-unsupported.txt" | grep -c 'not supported by open')"
 check "NVRM 报 No NVIDIA GPU found -> 算不匹配" "1" \
       "$(gpu_scan_driver_mismatch "$TMP/nvrm-none.txt" | grep -c 'No NVIDIA GPU found')"
@@ -266,7 +268,7 @@ RAW_DIR="$TMP/gpudetect"; RUN_DIR="$TMP/gpudetect"; mkdir -p "$RAW_DIR"
 # 第一版就是这么写的，结果整个套件从这里往下静默失效。
 # 子 shell 里改函数不会漏回来，结论用文件带出来。
 run_gpu_detect() {   # run_gpu_detect <dmesg样本> -> 结论写进 $TMP/gd.*
-  local fixture="$1"
+  local fixture="$1" bdfs="${2:-}" mock_query_rc="${3:-1}"
   (
     # 本套件只 source 了 stress.sh / gpu.sh（故意不 source core.sh —— 它里面的
     # ok()/info() 会把断言助手顶掉）。但 gpu_detect 要用四态常量，
@@ -290,7 +292,13 @@ run_gpu_detect() {   # run_gpu_detect <dmesg样本> -> 结论写进 $TMP/gd.*
     lspci() { printf '%s\n' \
       'c9:00.0 VGA compatible controller [0300]: NVIDIA Corporation GP102 [10de:1b06]' \
       'ca:00.0 VGA compatible controller [0300]: NVIDIA Corporation GP102 [10de:1b06]'; }
-    nvidia-smi() { return 1; }
+    nvidia-smi() {
+      if [[ "$1" == --query-gpu=index,pci.bus_id ]]; then
+        printf '%s\n' "$bdfs" | awk 'NF {print NR-1 ", " $0}'
+      fi
+      return "$mock_query_rc"
+    }
+    timeout() { shift; "$@"; }
     # capture 的替身：把准备好的 dmesg 放到 gpu_detect 要读的那个文件里
     capture() {
       local out="$1"
@@ -305,6 +313,7 @@ run_gpu_detect() {   # run_gpu_detect <dmesg样本> -> 结论写进 $TMP/gd.*
 
     : > "$TMP/gd.status"; : > "$TMP/gd.detail"
     gpu_detect >/dev/null 2>&1
+    printf '%s' "$GPU_USABLE" > "$TMP/gd.usable"
     printf '%s' "$GPU_MISMATCH" > "$TMP/gd.mismatch"
   )
 }
@@ -315,10 +324,24 @@ check "文案必须写明不影响整机结论" "1" \
       "$(grep -c '不影响整机结论' "$TMP/gd.detail" || true)"
 check "而且要留下不匹配的标志，供内部报告解释" "1" "$(cat "$TMP/gd.mismatch")"
 
-# 反面：同样是一张卡都认不到，但内核日志里没有任何"不支持"的证据 ——
-# 那就是卡真的坏了 / 供电插槽有问题，必须判 FAIL，不能被上面那条放过。
+# PCI 和驱动视图不完整不能证明硬件坏了，超时仍可能先吐出若干有效行。
+run_gpu_detect /dev/null
+check "查询无 BDF，无明确故障 -> SKIP" "SKIP" "$(cat "$TMP/gd.status")"
 run_gpu_detect "$TMP/nvrm-dead-card.txt"
-check "认不到卡且没有不匹配证据 -> FAIL（别让坏卡混过去）" "FAIL" "$(cat "$TMP/gd.status")"
+check "查询无 BDF，有 RmInitAdapter 故障 -> FAIL" "FAIL" "$(cat "$TMP/gd.status")"
+for query_rc in 0 1 124; do
+  run_gpu_detect /dev/null '00000000:c9:00.0' "$query_rc"
+  check "双卡查询仅返回一卡（rc=$query_rc）-> SKIP" SKIP "$(cat "$TMP/gd.status")"
+  check "不完整枚举不进入压测" 0 "$(cat "$TMP/gd.usable")"
+  check "保留查询退出码" "$query_rc" "$(awk '/BDF query exit status:/ {print $NF}' "$RAW_DIR/gpu-smi-query.txt")"
+done
+both_bdfs=$'00000000:c9:00.0\n00000000:ca:00.0'
+run_gpu_detect /dev/null "$both_bdfs" 124
+check "两行均已输出但查询超时 -> SKIP" SKIP "$(cat "$TMP/gd.status")"
+run_gpu_detect "$TMP/nvrm-dead-card.txt" '00000000:c9:00.0' 124
+check "超时且有独立 RmInit 证据 -> FAIL" FAIL "$(cat "$TMP/gd.status")"
+run_gpu_detect /dev/null "$both_bdfs" 0
+check "成功枚举双卡 -> PASS" PASS "$(cat "$TMP/gd.status")"
 check "不匹配的文案里不许把原因说成硬件异常" "0" \
       "$(grep -A8 'GPU_MISMATCH=1' <<<"$gd_chain" | grep -cE '故障|异常|损坏' || true)"
 

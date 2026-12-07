@@ -145,8 +145,9 @@ SCOPE    select_scope()           60 秒倒计时，默认全量（KLB_SCOPE）
             目录一旦建好就没法回头改了
 
          建立 RUN_DIR / RAW_DIR，早期日志并入 klburn.log
-         时钟可信度自检（年份 < 2024，或早于本介质构建日期 -> 标记存疑）
+         时钟早于介质构建时间时使用 undated_<UUID>；Portal 按 client_run_id 标识轮次
 
+         scan_disks()；仅 disk 范围在此双确认，拒绝则作废
          select_duration()        30 秒倒计时，默认 STANDARD
          └─ 「仅导出报告」那一档跳过它（一个部件都不压，没有时长可选）
 
@@ -165,8 +166,6 @@ PHASE 1  硬件采集                collect_all()
 
 REVIEW   config_review()          配置核对面板，60 秒倒计时，任意键继续
          └─ 全部读已经采好的 raw/，不重跑采集；超时自动往下，绝不卡住流程
-
-         confirm_disk_write()     破坏性写入两道确认，默认跳过
 
 PHASE 2  性能基准（机器空闲时）   bench_all()
          └─ **必须排在压测之前**：基准量的是"跑得多快"，和满载压测同时跑
@@ -614,21 +613,10 @@ rootfs/opt/klburn/
 
 ### 时间预算
 
-CPU / 内存 / GPU **并发**跑满所选时长，互不占用彼此的时间。
-硬盘单独测（fio 裸盘读写要是跟 CPU/内存满载凑一起，带宽/IOPS 会被 CPU 争用扭曲），
-额外占所选时长的 30%：
-
-| 档位 | CPU / 内存 / GPU（并发） | 硬盘（之后单独跑） | 压测合计 |
-|---|---|---|---|
-| QUICK 快速     | 10 分钟 | 3 分钟     | 13 分钟 |
-| STANDARD 标准  | 30 分钟 | 9 分钟     | 39 分钟 |
-| EXTENDED 加长  | 1 小时  | 18 分钟    | 1 小时 18 分钟 |
-| LONG 长测      | 2 小时  | 36 分钟    | 2 小时 36 分钟 |
-| SOAK 深度      | 4 小时  | 1 小时 12 分 | 5 小时 12 分钟 |
-| ENDURANCE 耐久 | 8 小时  | 2 小时 24 分 | 10 小时 24 分钟 |
-
-不确认破坏性写入时（默认就是不确认）硬盘那段为 0，压测合计就等于所选时长。
-"压测合计"不含采集、测后复查和出报告的时间，现场从开机到看到结论还要再多几分钟。
+full 的 CPU、内存和可用 GPU 并发运行，硬盘只读清单及 SMART。
+disk 双确认后将所选时长全部用于硬盘压测。QUICK、STANDARD、EXTENDED、LONG、
+SOAK、ENDURANCE 分别为 10 分钟、30 分钟、1 小时、2 小时、4 小时、8 小时。
+采集、基准、测后复查和报告生成另计。info 跳过时长菜单和老化压测。
 
 **性能基准（PHASE 2）不占上面这份预算**，它是压测之前的一段独立时间，
 实际耗时写进 `meta.json` 的 `budget.bench_secs`，报告里单列一行
@@ -641,9 +629,9 @@ CPU / 内存 / GPU **并发**跑满所选时长，互不占用彼此的时间。
 | 显卡间互联 | 卡多时几十秒 | 0 |
 | CPU 浮点算力 | 40000 阶 × 4 次约 1 分钟 | 0 |
 | 内存带宽 | 约 1 分钟 | 0 |
-| 硬盘顺序读写 | 每块盘每个方向 20 秒（`BENCH_DISK_SECS`） | **照跑**（`fio` 在盘里） |
+| 硬盘顺序读写 | 每块盘每个方向 20 秒（`BENCH_DISK_SECS`） | 仅 disk 双确认后执行 |
 
-所以一张没放 `vendor/bench/` 的盘，这一段只有硬盘那部分，几十秒就过去了。
+硬盘基准同样遵守范围与确认状态。
 
 档位的英文 key 存进 `meta.json` 的 `profile`（屏幕上显示的也是它），
 报告里显示对应的中文名 —— 两边靠 `generate_report.py` 里的 `PROFILE_TEXT` 对上，
@@ -731,9 +719,8 @@ sda-pd8|/dev/sda|megaraid,8   卡后面那块物理盘
 设备链，并**故意删掉 `/dev/mapper` 下的符号链接**来复现 Ventoy 禁用 udev 的条件，
 验证仍能反查出启动 U 盘。
 
-破坏性写入前还有两道人工确认：原样打出 `yes` 回车（打错、直接回车、120 秒超时
-一律跳过）→ 最终警告面板再列一遍要被擦除的盘，按 `y` 才真的开始（60 秒超时跳过）。
-**跳过记 SKIP，不算 FAIL。**
+disk 两次均需输入 y 或 yes 并回车；拒绝、空输入或超时即作废该轮。
+全量和信息档只进行被动磁盘采集。
 
 ---
 
@@ -1208,11 +1195,10 @@ check_fans() {
     单行 `\r` 只剩两处，都是"这时候屏幕上没有别的写入者"的场景：
     时长选择菜单、配置核对面板的倒计时。
 
-15. **原生控制台与重绘面板保持 ASCII，框线只用 `+ - | =`。**
-    唯一例外是 full 的两道破坏性硬盘确认：专用 fbterm 子进程用 UTF-8 和
-    文泉驿微米黑字体输出双语。它只显示确认，不运行测试；两次整行确认成功
-    且终端正常退出才返回授权。无帧缓冲/字体时保留完整英文，终端异常不授权。
-    该例外不扩大到其他界面，也不改变主流程的 `LC_ALL=C` 或 mem 入口。
+15. **H2+ 使用左侧强调线、横分隔和固定列位，右侧开放。**
+    full 与 mem 共用 Noto Sans Mono CJK SC 和 fbterm。中文帧缓冲显示由
+    `KLBURN_LANG=zh` 启用；串口、SOL、无 fb0 使用英文 ASCII。mem 启动保持零交互。
+    硬盘写授权只来自 disk 范围内两次成功的整行确认。
     FbTerm 退出会重启十分钟熄屏，调用方必须在成功、拒绝和异常退出后恢复
     原有不熄屏与光标设置；不能只检查确认屏，必须查看十分钟后的实际长测截图。
     FbTerm 还会对 dup(stdin) 设置 O_NONBLOCK；调用时必须重新打开输入描述符，
@@ -1924,14 +1910,22 @@ check_fans() {
 
 ### 平台私有构建（1.11.14）
 
-81. **只有平台构建的盘会联网上传，而且只传本轮、只在落盘之后。**
-    `platform-upload.json` 只由门户构建机写进私有工作区；公开源码和 GitHub 发布的盘
-    没有它，`platform_upload_run` 第一行就返回，不拉网口、不发请求。上传排在报告和
-    `SHA256SUMS` 都落到 U 盘之后，U 盘才是存档；传不上只在收尾屏写一行原因，
-    不进 `results.jsonl`、不影响整机结论（现场没网、令牌被停用都不是被测机器的问题）。
-    令牌只放盘内 0600 文件，不进 `config.sh`/`klburn.conf`/任何报告；平台拒收
-    （401/403）立即放弃不重试。`upload-without-config`、`upload-dhcp-into-run-dir`、
-    `upload-retry-revoked`、`upload-token-in-constants` 四条变异钉着。
+81. **每轮生成独立 UUID 并在 U 盘记录阶段心跳。** `run_manifest.json` 记录范围、
+    阶段、单调时间、最后事件序号及交付文件。下次启动将遗留运行标为 interrupted。
+    仅持有上传配置的介质发送 init、按序事件及冻结归档，重试限定同一构建。
+    USB outbox 收到匹配轮次、字节数及 SHA-256 的归档回执后释放冻结文件。
+    工程传输状态在日志和遥测 `upload` 中，现场事件只显示硬件检查与本地报告状态。
+
+82. **full 和 info 对被测硬盘只做被动采集。** fio、顺序读写基准及盘内自检仅在 disk 双确认后运行。
+    BMC 温度 -60°C 和 ns/na/of 不参与判定，真实 nr 判 FAIL；无交流输入的电源零值沿用独立分类。
+    压测增量中 GSP/RmInit 故障按物理 BDF 归属；明确不支持该卡的驱动判 SKIP，掉总线仍判 FAIL。
+    BERT 跳过历史记录单列 WARN；同期 CPU MCE、UE 或 fatal 仍独立判定。
+    系统、主板、系统 FRU 序列号依次回退，最后使用 MAC；仅排除完整占位串 `/psn/`。
+
+83. **遥测 v2 以同目录 rename 发布到 `/run/klburn/telemetry.json`。** 画面每秒可读取新快照，
+    硬件通常每五秒采样。k10temp、zenpower 在已确定的物理插槽内显示 Tdie 或 Tctl，
+    裕量按同一通道的 crit 减 input 计算。缺临界值或多路归属不明时裕量为空。
+    这是显示量，不产生温度合格线。[内核 k10temp 文档](https://docs.kernel.org/hwmon/k10temp.html)
 
 ---
 
@@ -1955,7 +1949,7 @@ check_fans() {
 | `test-concurrent-burn.sh` | CPU/内存/GPU 是真并发不是排队、并发期间只能有一个采样器、cleanup 要连孙进程一起收 | `factory-test.sh`、`lib/ui.sh`、`lib/gpu.sh`、`lib/stress.sh` |
 | `test-batch-tools.sh` | 仓库侧工具：**批次汇总的整机结论必须和盘里同一个口径**（一条判定都没有 != 通过）、对比工具只报差异不判合格也不碰性能数字、**GRUB 追加 memtest 菜单项之后第一条必须还是我们的测试项**（`set default=0` 指的就是它，插错位置 = 插上盘开机跑的是内存测试） | `tools/*.py`、`build/lib/patch-grub.py` |
 | `test-disk-exclusion.sh` | U 盘反查排除（Ventoy 同构设备链）。**需要 root** | `lib/storage.sh` |
-| `test-platform-upload.py` | 平台私有构建的本轮日志上传：本地假门户 + 真上传脚本 + 真 bash 包装。只传本轮目录、分块续传、令牌被拒立即放弃不重试、连不上有总时限、配置非法不联网；没有上传配置（公开版）时不拉网口、不发请求；DHCP 日志不进已算完清单的本轮目录 | `lib/platform_upload.py`、`lib/network.sh` |
+| `test-platform-upload.py` | 平台私有构建的本轮日志上传：本地假门户 + 真上传脚本 + 真 bash 包装。构建隔离、事件续传、冻结字节及归档回执、令牌被拒立即放弃不重试、连不上有总时限、配置非法不联网；没有上传配置（公开版）时不拉网口、不发请求；DHCP 日志不进已算完清单的本轮目录 | `lib/platform_upload.py`、`lib/network.sh` |
 | `test-customize.py` | 独立定制提交与品牌输入、成对产物下载校验、失败日志保留；SSH 传输在 POSIX 接收端实际执行 Git 可执行文件，并确认执行位篡改会使源码变脏。网络边界模拟，不代表 Windows 或真实 SSH 后端运行 | `tools/customize/klburn-builder.py` |
 
 上面这些都在 `run-all.sh` 里。下面两条**不在**，要单独跑：
@@ -2031,50 +2025,13 @@ sudo ./tests/e2e-qemu.sh --stage full --disk-stress --workdir /home/li/e2e-ds   
 在这之前，守它的只有 `test-disk-exclusion.sh` 用 loop + dm-linear 搭的设备链，
 **一次都没真让 fio 跑起来写过盘**。
 
-难点是那两道确认提示出现的时刻不固定（在 `collect_all` 之后，采集耗时随机器变），
-**按时间盲发按键不可接受 —— 按错方向就是真擦盘**。
+默认完整档验 full 的被动边界。结果流中没有硬盘压力、基准及自检项，
+`disk_confirmed=0`、`disk_tested` 为空，模拟硬盘的实际分配块数不变。
 
-解法是**轮询 `usb.img`**：虚拟机写进 exFAT 的 `klburn.log`，在宿主机看来就是
-镜像里的一段字节。使用 `tests/lib/e2e-log-wait.sh` 的 `image_has` 按 1MiB
-分块查找，并保留块尾以识别跨块锚点；额外诊断也应复用这个有界读取器。
-**不要直接用 `grep -a` 按行扫描 GB 级原始镜像**：大段无换行的零字节可能使其
-分配 GB 级内存，即使只读，也会挤占正在验收的 QEMU 并触发 OOM。
-U 盘那块**没有** `cache=unsafe`，flush 是真会落盘的。五个锚点：
-
-| 锚点（`klburn.log` 里的字串） | 意思 | 接着做什么 |
-|---|---|---|
-| `Report      :` | 开机完成，时长菜单要出来了 | 发**一次** `1`（菜单是单键读，多发的会漏进下一个提示的整行读取，`1yes` ≠ `yes`） |
-| `live media disks` | 选档生效、`scan_disks` 开始了 | 等采集 |
-| `verify_dmesg_boot` | `collect_all` 的最后一条日志 | 等 3 秒，发一个 `spc` 把配置核对面板放过去 |
-| `Configuration review done` | 配置核对面板已过 | 等 3 秒，发 `y` `e` `s` `ret` |
-| `Disk stress test confirmed by operator` | 两道确认都过了 | 等 fio 跑完 |
-
-**普通完整档（不带 `--disk-stress`）现在走的是同一套。** 它原来是"按 QEMU 的秒表
-每 4 秒盲按一次、连按 200 秒"，1.7.3 改成和上面一样：等 `Report      :`
-确认开机完成 → 只发一次 `1`（**不发回车** —— 空输入在 `select_duration` 里
-是"用默认档"，抢在 `1` 前面就选成 STANDARD 了）→ 用 `live media disks` 验证选中。
-收尾等 `Internal engineering report:`（`factory-test.sh` 记的最后一条）。
-
-> 这两条都是**看截图**才发现的，改之前所有断言都是绿的：
-> 连按几十次留在 tty 缓冲里的键，被收尾菜单一次全吃掉，把最终结论那一屏刷成
-> 满屏 `Unknown option.`，PASS 大字全被顶出屏幕；顺带还有一个 ——
-> 多出来的键会被配置核对面板的单键读吃掉，那一屏一闪而过，
-> **60 秒倒计时从来没被真跑过**。产品的行为都没错，错的是驱动它的脚本。
-
-> `Configuration review done` 是 1.7.0 加的。在那之前 `verify_dmesg_boot` 之后
-> 紧接着就是写确认，直接发 `yes` 就行；加了配置核对面板以后，`y` 会被面板的
-> **单键读**吃掉，剩下 `es` 进整行读 —— 不等于 `yes`，这一轮就静默变成了跳过，
-> 而表面上看像是确认机制不灵。放过面板用的那个 `spc` 是特意选的：
-> 万一它落到后面那个整行读上，`confirm_disk_write` 会先把空白全部去掉再比
-> （`norm="${answer//[[:space:]]/}"`），一个前导空格不会把 `yes` 变成别的东西。
-
-第二道（最终警告面板）没有自己的日志锚点（面板只是 `printf`），
-但它紧跟第一道、中间不做任何硬件动作，时间窗是确定的，而且面板本身有 60s 超时；
-发完之后有锚点可验，没过就补发一次。
-
-开跑前还有一条断言：**这些锚点在开机前都不能已经在镜像里**。
-否则轮询会在第 0 秒误命中，确认键就在完全错误的时刻发出去 —— 而这一轮的按键
-是"确认擦盘"。
+`--disk-stress` 选择 disk 范围并要求至少一块模拟空白盘。启动前检查日志锚点不存在；
+开机选范围，等 `Scope       : DISK ONLY` 和 `testable,` 落盘后发两次整行确认。
+收到 `Disk stress test confirmed by operator` 才选 QUICK。结果以同轮 `Checksums:`、
+归档文件和盘镜像交叉验收。单独传 `--scope disk` 时驱动回答 no，验证拒绝路径。
 
 三条验收缺一不可：
 

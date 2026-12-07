@@ -404,7 +404,7 @@ disk_confirm_console() {
   # 独立 HOME 不读取现场用户的 fbterm 配置/输入法，不改变全局 locale 或字体。
   # 总超时是两道原有倒计时外加启动余量，异常退出不能留下无人值守的终端。
   HOME="$session" LC_ALL=C.UTF-8 timeout --foreground --kill-after=5s "$(( timeout + 75 ))" \
-    fbterm --font-names='WenQuanYi Micro Hei Mono' --font-size=16 \
+    fbterm --font-names='Noto Sans Mono CJK SC' --font-size=16 \
     -- /bin/bash /opt/klburn/disk-confirm-console.sh "$session" "$timeout" \
     < /proc/self/fd/0 || terminal_rc=$?
   # 重新打开 stdin 创建独立的 open file description；dup/子 shell 仍会共享状态。
@@ -439,8 +439,9 @@ confirm_disk_write() {
   fi
 
   if [[ "${KLB_DISK_CJK:-0}" != 1 && "${TERM:-}" == linux && -t 0 && -t 1 && -c /dev/fb0 ]] \
+      && [[ "${KLBURN_LANG:-zh}" == zh ]] \
       && command -v fbterm >/dev/null 2>&1 \
-      && [[ -r /usr/share/fonts/truetype/wqy/wqy-microhei.ttc ]]; then
+      && [[ -r /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc ]]; then
     disk_confirm_console "$timeout"
     return $?
   fi

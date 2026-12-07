@@ -69,7 +69,7 @@ DISK_STRESS=0
 # 硬盘专测那一轮，确认屏有没有被我们**故意拒掉**（1.10.1）。
 # 拒掉之后这一轮应该作废（FAIL + 「本轮测试未执行」），而不是静默跳过继续跑。
 DISK_SCOPE_DECLINED_EXPECTED=0
-SCOPE="full"          # 本轮测试范围（1.9.5 新增的那个菜单）
+SCOPE=""              # 默认 full；--disk-stress 单独使用时选 disk
 # 验的是哪一种盘（1.10.0）。mem 盘**开机不问任何东西**，所以下面所有
 # 按键时序、范围后缀断言、INTERNAL_ 报告断言都不适用，要单走一条。
 EDITION="full"
@@ -86,7 +86,7 @@ usage() {
                        可用数据分区"。验的是：报告不会被写到不该写的地方、
                        而且流程照常跑完不卡死（现场应看到黄色大框警告）
   --disk-stress        真的过掉两道破坏性写确认，让 fio 往那两块空白盘上写。
-                       **只在 --stage full 下有效，默认关。**
+                       **仅配 --stage full，自动选择 disk 范围；显式指定其他范围会报错。**
                        验的是全项目最危险的一条：fio 不会写穿启动 U 盘
   --scope S            本轮测试范围：full（默认）/ cpu / mem / gpu / disk / info。
                        脚本会在范围菜单上按对应的键，并断言报告目录名带上了
@@ -174,6 +174,15 @@ fi
 # 范围菜单排在**建立报告目录之前**（范围要进目录名），所以这一键必须比
 # 时长菜单那一键更早发出去。两张表和 lib/ui.sh 的 select_scope、
 # lib/core.sh 的 scope_tag 是同一套，改一处这里就要跟着改。
+if (( DISK_STRESS )); then
+  [[ "${SCOPE:-disk}" == disk && "$SPARE_N" =~ ^[1-9][0-9]*$ ]] || {
+    echo '--disk-stress 需要 disk 范围及至少一块模拟空白盘' >&2
+    exit 2
+  }
+  SCOPE=disk
+else
+  SCOPE="${SCOPE:-full}"
+fi
 case "$SCOPE" in
   full) SCOPE_KEY=1; SCOPE_TAG="Full" ;;
   cpu)  SCOPE_KEY=2; SCOPE_TAG="CPU"  ;;
@@ -221,18 +230,10 @@ if [[ "$EDITION" == "mem" ]]; then
   fi
 fi
 
-# --disk-stress 验的是"fio 真写盘、而且不会写穿启动 U 盘"。硬盘专测那一档
-# 拿的是**全部**时长（不是全量档的 30%），跑起来久得多，而且这条路的按键
-# 时序是按全量档调的。要验硬盘专测另开一轮，别把两件事绞在一起。
-if (( DISK_STRESS )) && [[ "$SCOPE" != "full" ]]; then
-  printf '致命: --disk-stress 目前只支持 --scope full（按键时序是按它调的）\n' >&2
-  exit 2
-fi
-
 # ---------------------------------------------------------------- 前置检查
 (( EUID == 0 )) || die "要 root：要 losetup 造分区、要挂 exFAT、还要用 /dev/kvm"
 
-for t in qemu-system-x86_64 sgdisk mkfs.exfat losetup truncate; do
+for t in qemu-system-x86_64 sgdisk mkfs.exfat losetup truncate jq; do
   command -v "$t" >/dev/null 2>&1 || die "缺 $t（apt-get install qemu-system-x86 gdisk exfatprogs）"
 done
 
@@ -436,6 +437,11 @@ fi
 #    "No bootable device" 停在那儿 —— 而脚本这边看到的现象是
 #    "跑完 U 盘里什么都没有"，和产品没落盘长得一模一样。
 #    现场是工程师在 BIOS 菜单里手动选 U 盘，bootindex 就是在模拟这一下。
+if (( DISK_STRESS )); then
+  for marker in "Scope       : DISK ONLY" "testable," "Disk stress test confirmed by operator" "Checksums:"; do
+    require_absent_log_anchor "$marker" || die "写盘验收锚点在启动前已存在"
+  done
+fi
 if [[ "$EDITION" == mem && "$STAGE" == smoke ]]; then
   require_absent_log_anchor 'Report PDF written' || die '内存报告完成锚点在启动前已存在'
   ok '内存报告完成锚点在启动前不存在'
@@ -550,155 +556,6 @@ if [[ "$STAGE" == "smoke" ]]; then
     printf '       ... %ss\n' "$t"
   done
   fi   # EDITION == mem 的那一支到此为止
-elif (( DISK_STRESS )); then
-  # ================================================================
-  # 完整档 + 真写盘：全程按**日志锚点**走，一次盲发按键都没有
-  # ================================================================
-  info "完整档 + 破坏性写：选 QUICK -> 过两道确认 -> fio 真写盘 -> 关机"
-
-  # 锚点必须是"虚拟机写出来的"，不能是 ISO 里本来就有的字节。
-  # 万一某个字串在镜像里一开始就有，轮询会在第 0 秒命中，按键就在完全错误的
-  # 时刻发出去 —— 而这一轮的按键是"确认擦盘"。所以先验一遍它们现在都不在。
-  preexist=""
-  for n in "Report      :" "$AFTER_DURATION" "verify_dmesg_boot" \
-           "Configuration review done" "Disk stress test confirmed by operator"; do
-    image_has "$n" && preexist="$preexist [$n]"
-  done
-  if [[ -z "$preexist" ]]; then
-    ok "五个日志锚点在开机前都不在镜像里（不会在错误的时刻发出确认键）"
-  else
-    bad "这些锚点在开机前就已经在镜像里了，轮询会立刻误命中：$preexist"
-    printf '\n通过 %d 项，失败 %d 项\n' "$PASS" "$FAIL"; exit 1
-  fi
-
-  # ---------------- 选档：只按一次 ----------------
-  # 时长菜单是**单键**读（read -n 1），一个 "1" 就选中了。
-  # **绝不能像下面那个分支那样反复按**：多按出来的键会留在 tty 缓冲里，
-  # 被后面 confirm_disk_write 的整行读取吃掉 —— "1yes" 不等于 "yes"，
-  # 于是本该擦盘的这一轮又静默变成了跳过，而且看起来像是机制不灵。
-  # ---------------- 范围菜单（1.9.5，排在时长菜单之前）----------------
-  # 它在建立报告目录之前，所以没有任何日志锚点可等（那时候 klburn.log 还在
-  # 内存里，没落到"U 盘"上）。只能按时间：SELECT_START 之后菜单已经画出来，
-  # 而它有 60 秒倒计时，窗口很宽。**只按一次**（多按的键会被后面的整行读吃掉，
-  # "1yes" 不等于 "yes"，那一轮就静默变成跳过擦盘）。
-  sleep "$SELECT_START"
-  mon "sendkey $SCOPE_KEY"
-  info "范围菜单已按 [$SCOPE_KEY]（$SCOPE）"
-
-  if wait_for_log "Report      :" 240 "开机完成，时长菜单要出来了"; then
-    sleep 2
-    mon "sendkey 1"
-    if ! wait_for_log "$AFTER_DURATION" 60 "选档已生效、开始采集"; then
-      # 还没进采集说明还卡在菜单上（这时候补一下键是安全的，
-      # 因为除了菜单没有别的读取者）
-      mon "sendkey 1"
-      wait_for_log "$AFTER_DURATION" 60 "选档已生效、开始采集" || true
-    fi
-  else
-    bad "开机 240s 都没写出第一批日志 —— 后面的按键一律不发"
-  fi
-  shot "boot"
-
-  # ---------------- 配置核对面板（1.7.0 新增，插在采集和写确认之间）----------------
-  # 这一屏有 60 秒倒计时、按任意键立即继续。它把原来那个"看到
-  # verify_dmesg_boot 就发 yes"的时序整个顶开了：现在 yes 的第一个字符会被
-  # 面板的单键读吃掉，剩下 "es" 进整行读 —— 不等于 "yes"，这一轮静默变成跳过。
-  #
-  # 所以改成：先等采集结束，按一下空格把面板放过去，再等面板**自己的**锚点，
-  # 确认已经走到写确认那一步了才发 yes。
-  #
-  # 空格这个键是特意选的：万一它落到了后面那个整行读上，confirm_disk_write
-  # 会先把空白全部去掉再比（norm="${answer//[[:space:]]/}"），一个前导空格
-  # 不会把 "yes" 变成别的东西。方向永远是安全的那一侧。
-  if wait_for_log "verify_dmesg_boot" 900 "采集跑完（下一步是配置核对面板）"; then
-    sleep 3
-    mon "sendkey spc"
-    shot "config-review"
-  else
-    bad "没等到采集结束的锚点 —— 按键一律不发（盲发按错方向就是真擦盘）"
-  fi
-
-  # ---------------- 第 1 道：整行读，必须原样打出 yes ----------------
-  # 锚点用配置核对面板收尾那条日志。它一落盘，紧接着就是 confirm_disk_write
-  # 把提示打出来（120s 超时）。
-  # 等 90s：面板自己最多停 60 秒（没按到键就靠超时走），留够余量。
-  disk_confirm_sent=0
-  if wait_for_log "Configuration review done" 90 "配置核对面板已过（下一步就是破坏性写确认）"; then
-    sleep 3
-    mon "screendump $WORK/shot-disk-confirm-first.ppm"
-    for c in y e s; do mon "sendkey $c"; done
-    mon "sendkey ret"
-    disk_confirm_sent=1
-    info "第 1 道确认已发出（yes + 回车）"
-  else
-    bad "没等到配置核对面板结束的锚点 —— 按键不敢发（盲发按错方向就是真擦盘）"
-  fi
-
-  # ---------------- 第 2 道：最终警告面板，打 y 再回车 ----------------
-  # 这一道没有自己的日志锚点（面板只是 printf），但它**紧跟着**第 1 道，
-  # 中间不做任何硬件动作，时间窗是确定的，而且面板本身有 60s 超时。
-  # 发完之后有锚点可验：两道都过了 confirm_disk_write 会打一条 ok。
-  #
-  # ⚠️ 1.9.9 起第 2 道**也是整行读**（打 y 或 yes 再回车），不再是单键。
-  #    现场反馈是"第一遍 yes 没毛病，第二遍不知道该打 y 还是 yes" ——
-  #    同一件事在相邻两屏上换了两种交互本身就是个坑，而且单键那种
-  #    按下去的一瞬间就开始擦盘，连反悔的余地都没有。
-  #    **所以这里必须补一个 ret，只发 y 是过不去的。**
-  if (( disk_confirm_sent )); then
-    sleep 4
-    mon "screendump $WORK/shot-disk-confirm-final.ppm"
-    mon "sendkey y"; sleep 1; mon "sendkey ret"
-    if wait_for_log "Disk stress test confirmed by operator" 90 "两道确认都通过"; then
-      ok "两道破坏性写确认都通过了（fio 会真的往裸盘上写）"
-    else
-      mon "sendkey y"; sleep 1; mon "sendkey ret"
-      if wait_for_log "Disk stress test confirmed by operator" 60 "两道确认都通过"; then
-        ok "两道破坏性写确认都通过了（第 2 道补发了一次 y+回车）"
-      else
-        bad "没能通过破坏性写确认 —— 这一轮 fio 不会写盘，下面几条必然红"
-      fi
-    fi
-  fi
-  shot "confirmed"
-
-  # ---------------- 等它跑完 ----------------
-  # QUICK 是 CPU/内存并发 600s，硬盘再单独 180s（30%），加上采集/复查/出报告。
-  # 这里不再盲等固定秒数，而是等最后那条 "Report written:"。
-  info "等压测 + 出报告（QUICK 600s 并发 + 硬盘 180s + 余量）"
-
-  # 压测期间截一张。**界面改动只有截图验得了** —— 单元测试能保证列宽和字符集，
-  # 保证不了"在真控制台上看着对不对"（颜色、对齐、有没有被别的输出顶花）。
-  # 挑第 90 秒：这时候并发压测已经跑起来、读数都有值了，离硬盘阶段还远。
-  if wait_for_log "[CPU] stress-ng on all" 1800 "基准与专项验证完成、CPU 压测开始"; then
-    sleep 20
-    shot "burn-in"
-    # 受限后端上，启动锚点后的第一张仍可能是采集日志；保留它，再取稳态画面。
-    # 两张都要人工检查，文件存在不等于仪表盘视觉通过。
-    sleep 70
-    shot "burn-in-90"
-  else
-    bad "未看到 CPU 压测启动锚点，不能把基准阶段截图当成压测仪表盘"
-  fi
-
-  if wait_for_log "Sequential write" 900 "fio 开始跑了"; then
-    ok "fio 真的启动了（日志里有顺序写那一段）"
-    sleep 25          # 让逐盘带宽/IOPS 采到第二个点，否则那一屏还是 "warming up"
-    shot "disk-stress"
-  else
-    bad "日志里没有 fio 启动的痕迹"
-  fi
-  wait_for_log "Report written:" 1500 "报告已生成，可以关机了" || \
-    info "没等到出报告，照常往下走（下面的断言会说明发生了什么）"
-  # 出完报告再等一下：PASS/FAIL 大字和收尾菜单是在那之后才打的
-  sleep 12
-  shot "burn-done"
-
-  info "发关机键"
-  for (( t = 0; t < 300; t += 10 )); do
-    kill -0 "$QEMU_PID" 2>/dev/null || { ok "收尾菜单按 p 之后虚拟机正常关机"; break; }
-    mon "sendkey p"
-    sleep 10
-  done
 else
   info "完整档：等开机 -> 选 QUICK -> 跑完 -> 关机"
   # 先等 KLBurn 真的起来，**别按 QEMU 的秒表**：开机快慢差十几秒，
@@ -714,37 +571,21 @@ else
 
   wait_for_log "Report      :" 300 "KLBurn 起来了（时长菜单马上出来）" || true
 
-  # ---------------- 硬盘专测：确认屏排在时长菜单**之前**（1.10.1）----------------
-  #
-  # ⚠️⚠️ 只有 `--scope disk` 走这一段。别的范围这一屏根本不出现，
-  #    在这儿发键会一路漏到时长菜单上去。
-  #
-  # 这一段验的是 1.10.1 那个流程改动**在真机上确实是这个顺序**：
-  # 选完范围 -> 立刻问擦盘 -> 才问时长。单元测试只能验源码里的行号先后，
-  # 验不了"现场那一屏真的先出来"。
-  #
-  # **故意打一个不是 y/yes 的答案**，验的是「不确认 = 这一轮作废」那条新语义：
-  #   * 不写任何一个字节到任何一块盘（冒烟档跑得起来的前提）
-  #   * 跑出来的是 FAIL + 「本轮测试未执行」，不是一份看起来完整的绿报告
-  #   * 而 1.10.0 那版在这里是**静默跳过继续跑**，最后打绿色 PASS ——
-  #     操作员选了「只测硬盘」，拿到一份一项硬盘压测都没跑的"通过"报告
-  #
-  # ⚠️ **必须同时满足"这一轮真挂了空白盘"**（`--spare-disks` > 0）。
-  #    一块候选盘都没有时 `confirm_disk_write` 压根不会被调到（走的是
-  #    「没有可测硬盘」那条跳出），这一屏不出现 —— 那时候发出去的键会一路
-  #    漏到时长菜单上，而 `ret` 在那儿的意思是"用默认档"，冒烟档直接变 30 分钟。
-  if [[ "$SCOPE" == "disk" ]] && (( SPARE_N > 0 )); then
-    # scan_disks 的这条日志紧挨着确认屏（它就是拿它列候选盘的）
-    if wait_for_log "testable," 240 "候选盘枚举完（下一步就是擦盘确认屏）"; then
-      sleep 3
-      shot "disk-confirm"
-      # 打一个明确不是 y/yes 的答案。**绝不能发 y** —— 那是真擦盘。
-      for c in n o; do mon "sendkey $c"; done
-      mon "sendkey ret"
-      info "硬盘专测确认屏已回答 no（验的是「不确认就作废」）"
-      DISK_SCOPE_DECLINED_EXPECTED=1
+  # 先核实本轮范围和候选盘，再向 QEMU 专用空白盘的确认屏发送按键。
+  if [[ "$SCOPE" == disk ]] && (( SPARE_N > 0 )); then
+    wait_for_log "Scope       : DISK ONLY" 90 "已进入硬盘范围" || die "无法核对范围"
+    wait_for_log "testable," 240 "候选盘枚举完毕" || die "未进入候选盘确认"
+    sleep 3
+    shot "disk-confirm-first"
+    if (( DISK_STRESS )); then
+      for c in y e s ret; do mon "sendkey $c"; done
+      sleep 4
+      shot "disk-confirm-final"
+      for c in y ret; do mon "sendkey $c"; done
+      wait_for_log "Disk stress test confirmed by operator" 90 "双确认成功" || die "未收到写盘确认"
     else
-      bad "硬盘专测没等到候选盘枚举的锚点 —— 后面的键一律不发"
+      for c in n o ret; do mon "sendkey $c"; done
+      DISK_SCOPE_DECLINED_EXPECTED=1
     fi
   fi
 
@@ -767,19 +608,19 @@ else
   #     把最终结论那一屏刷成满屏 "Unknown option."，PASS 大字全被顶出屏幕。
   #     产品的行为没错（不认识的键就该这么答），毁掉的是最值得看的那一屏。
   #     这两条都是看截图逮到的，断言全绿。
-  sleep 2
-  mon "sendkey 1"
-  if ! wait_for_log "$AFTER_DURATION" 60 "选档已生效、开始采集"; then
-    # 还卡在菜单上就补一次（这时候除了菜单没有别的读取者，补键是安全的）
+  if [[ "$SCOPE" != info ]] && (( ! DISK_SCOPE_DECLINED_EXPECTED )); then
+    sleep 2
     mon "sendkey 1"
-    wait_for_log "$AFTER_DURATION" 60 "选档已生效、开始采集" || true
+    wait_for_log "$AFTER_DURATION" 90 "选档已生效、开始采集" || true
   fi
 
   # 配置核对那一屏没人按键了，靠它自己 60 秒倒计时往下走 ——
   # 顺便把「绝不能卡住流程」这条**真跑一遍**（只按一次之后 tty 缓冲是空的，
   # 这一屏才真的会停满 60 秒；以前反复按的时候它一闪就过去了）。
   # 锚点用带冒号的那条（面板画出来时打的），"Configuration review done" 是它走完了。
-  wait_for_log "Configuration review:" 420 "配置核对屏出来了" && { sleep 3; shot "config-review"; }
+  if [[ "$SCOPE" != gpu && ( "$SCOPE" != disk || "$DISK_STRESS" == 1 ) ]]; then
+    wait_for_log "Configuration review:" 420 "配置核对屏出来了" && { sleep 3; shot "config-review"; }
+  fi
 
   # 压测仪表盘：现场要盯八个小时的就是这一屏，**改了界面就必须真去看这张图**
   # （1.7.2/1.7.3 有七个问题是只有看图才发现的，当时断言全绿）。
@@ -803,7 +644,8 @@ else
     # 这两个"有没有仪表盘"取决于这台机器：QEMU 里没有显卡、硬盘也不会被确认，
     # 于是根本不进 PHASE 3。等不到就安静地跳过，别把一轮验证拖长 15 分钟。
     gpu)      BURN_ANCHOR="[GPU] gpu_burn on"; BURN_WAIT=300 ;;
-    disk)     BURN_ANCHOR="Sequential write";  BURN_WAIT=300 ;;
+    disk)     BURN_ANCHOR=""; BURN_WAIT=0
+              if (( DISK_STRESS )); then BURN_ANCHOR="Sequential write"; BURN_WAIT=900; fi ;;
     info)     BURN_ANCHOR="";                  BURN_WAIT=0   ;;
   esac
 
@@ -823,8 +665,7 @@ else
   #    第一版挑了 "Report      :" —— 那是开机时就打的一行（报告路径），
   #    第 0 秒就命中，于是脚本在采集还没做完的时候就开始发关机键，
   #    整轮被拦腰截断，而且**所有断言照样绿**（报告目录建出来了、版本号对得上）。
-  #    "Internal engineering report:" 是 factory-test.sh 记的最后一条，
-  #    它出现 = 两份报告都写完了。
+  #    "Checksums:" 在报告生成并写出校验清单之后才记录。
   # ---------------- 选档到底选中了没有 ----------------
   #
   # 上面那一按是**打时间窗**，打不中的后果是菜单 30 秒超时回落 STANDARD ——
@@ -854,11 +695,17 @@ else
   #    `sleep 8` 是另一件事：锚点刚出现时这一行的尾巴可能确实还没落盘，
   #    等一下再查，省得在边界上误报。
   REPORT_WAIT=1500
-  if wait_for_log "Time budget:" 420 "时间预算已确定"; then
+  case "$SCOPE" in
+    full) budget_prefix="concurrently for" ;;
+    mem)  budget_prefix="Time budget: MEMORY for" ;;
+    *)    budget_prefix="Time budget: ${SCOPE^^} for" ;;
+  esac
+  if [[ "$SCOPE" != info ]] && (( ! DISK_SCOPE_DECLINED_EXPECTED )) &&
+     wait_for_log "Time budget:" 420 "时间预算已确定"; then
     sleep 8                     # 让这一行的尾巴也落进镜像
-    if image_has "concurrently for 0h10m00s"; then
+    if image_has "$budget_prefix 0h10m00s"; then
       ok "选档生效：QUICK（10 分钟）"
-    elif image_has "concurrently for 0h30m00s"; then
+    elif image_has "$budget_prefix 0h30m00s"; then
       # 不在这里判失败：[4/4] 那条读 meta.json 的断言才是正式出口，
       # 这里只负责把等待上限放宽到够用，免得整轮以一句看着像产品卡死的
       # 「等了 1500s 也没等到报告」收场。
@@ -872,7 +719,7 @@ else
   fi
 
   info "等压测跑完 + 出报告（上限 ${REPORT_WAIT}s）"
-  if wait_for_log "Internal engineering report:" "$REPORT_WAIT" "两份报告都写完了"; then
+  if wait_for_log "Checksums:" "$REPORT_WAIT" "报告和校验清单已落盘"; then
     sleep 3          # 让逐项结果那二十几行打完
   else
     info "没等到收尾那一行，还是截一张，现场看它卡在哪"
@@ -967,7 +814,7 @@ fi
 # ⚠️ --disk-stress 会先在 out/ 里放一份"上一轮的报告"当哨兵。它也是个目录，
 #    不排掉的话 head -1 有一半概率挑中它，然后下面每一条断言都对着一个假目录跑
 #    —— 全红，而且原因指向完全不相干的地方。
-RUNDIR="$(find "$MNT/out" -maxdepth 1 -mindepth 1 -type d ! -name '*_PREVIOUS_RUN' \
+RUNDIR="$(find "$MNT/out" -maxdepth 1 -mindepth 1 -type d ! -name '*_PREVIOUS_RUN' ! -name '.*' \
           2>/dev/null | head -1)"
 if [[ -n "$RUNDIR" ]]; then
   ok "U 盘里出现了报告目录：out/$(basename "$RUNDIR")"
@@ -1173,6 +1020,23 @@ else
     bad "meta.json 不存在"
   fi
 
+  if [[ "$SCOPE" == full || "$SCOPE" == info ]]; then
+    if jq -e '.disk_confirmed == 0 and .disk_tested == ""' "$RUNDIR/meta.json" >/dev/null &&
+       jq -es 'length > 0 and all(.[]; (.id | test("^(stress_disk|verify_disk_selftest|bench_disk)") | not))' \
+         "$RUNDIR/results.jsonl" >/dev/null &&
+       [[ ! -e "$RUNDIR/raw/smart-selftest-start.txt" ]] &&
+       ! compgen -G "$RUNDIR/raw/bench/fio-*.json" >/dev/null &&
+       ! grep -Eq 'Disk stress test confirmed by operator|Starting on-disk short self-test|Sequential write' "$RUNDIR/klburn.log"; then
+      ok "$SCOPE 档没有启动硬盘压测、基准或设备自检"
+    else
+      bad "$SCOPE 档的被动采集边界或证据不完整"
+    fi
+    for i in "${!SPARES[@]}"; do
+      [[ "$(spare_alloc "${SPARES[$i]}")" == "${SPARE_ALLOC_BEFORE[$i]}" ]] &&
+        ok "模拟硬盘 $i 保持空白" || bad "模拟硬盘 $i 有新分配的数据块"
+    done
+  fi
+
   # --- 校验清单必须真的校验得过 ---
   #
   # ⚠️ 这条只有拿**真跑出来的 run-dir** 才验得了，而且 1.9.6 之前它是红的：
@@ -1332,7 +1196,9 @@ else
     # ---- 3. stress_disk 判 PASS，不是 SKIP ----
     # SKIP 也能让整轮"全绿"，所以必须明确要求 PASS：
     # SKIP 意味着确认键没打中，这一轮压根没写过盘，上面两条也就无从谈起。
-    if [[ -s "$RUNDIR/results.jsonl" ]] && command -v jq >/dev/null 2>&1; then
+    if [[ ! -s "$RUNDIR/results.jsonl" ]]; then
+      bad "缺少真实写盘结论"
+    else
       st="$(jq -r -s '[.[]|select(.id=="stress_disk")]|.[0].status // "(没有这一项)"' \
             "$RUNDIR/results.jsonl" 2>/dev/null)"
       if [[ "$st" == "PASS" ]]; then

@@ -52,6 +52,22 @@ RT="rootfs/opt/klburn"
 # 让函数兼职报告文件名的话就得先跑一次再回滚，那才是真正危险的设计。
 S=$'\x1f'
 MUTATIONS=(
+"bmc-empty-temp${S}未装温度通道 -60°C 误判${S}test-phase1${S}$RT/lib/verify.sh${S}mut_bmc_empty_temp"
+"bmc-ns-breach${S}失效通道越线误判${S}test-phase1${S}$RT/lib/verify.sh${S}mut_bmc_ns_breach"
+"bmc-real-nr${S}真实 nr 告警被忽略${S}test-phase1${S}$RT/lib/verify.sh${S}mut_bmc_real_nr"
+"gpu-gsp-pass${S}压力阶段固件启动失败被漏判${S}test-phase1${S}$RT/lib/gpu_events.py${S}mut_gpu_gsp_pass"
+"gpu-unsupported-fail${S}有明确证据的驱动不兼容误判${S}test-phase1${S}$RT/lib/gpu_events.py${S}mut_gpu_unsupported_fail"
+"bert-history-fail${S}固件历史记录误判为本轮故障${S}test-phase1${S}$RT/lib/verify.sh${S}mut_bert_history_fail"
+"mce-ignored${S}同轮真实 MCE 随 BERT 一起被过滤${S}test-phase1${S}$RT/lib/verify.sh${S}mut_mce_ignored"
+"full-active-disk${S}全量错误启用裸盘写${S}test-hw-checks${S}$RT/lib/core.sh${S}mut_full_active_disk"
+"info-active-disk${S}信息采集错误启用盘基准${S}test-hw-checks${S}$RT/lib/core.sh${S}mut_info_active_disk"
+"disk-write-lost${S}硬盘专测无法启用盘压测${S}test-hw-checks${S}$RT/lib/core.sh${S}mut_disk_write_lost"
+"psn-accepted${S}字段占位串被当成机器身份${S}test-phase1${S}$RT/lib/core.sh${S}mut_psn_accepted"
+"psn-overmatch${S}包含 PSN 的有效序列号被误删${S}test-phase1${S}$RT/lib/core.sh${S}mut_psn_overmatch"
+"customer-json-wear${S}客户结构化交付包含寿命字段${S}test-report-render${S}$RT/report/customer_export.py${S}mut_customer_json_wear"
+"customer-json-empty${S}客户结构化交付丢失真实设备${S}test-phase1${S}$RT/report/customer_export.py${S}mut_customer_json_empty"
+"screen-event-leak${S}工程传输事件进入现场屏幕${S}test-ui-h2plus${S}$RT/lib/ui.sh${S}mut_screen_event_leak"
+"screen-online-lost${S}授权在线提示消失${S}test-phase1${S}$RT/lib/ui.sh${S}mut_screen_online_lost"
 "disk-console-restores-blanking${S}中文终端退出后不恢复原有禁用熄屏策略${S}test-disk-console${S}$RT/lib/storage.sh${S}mut_disk_console_restores_blanking"
 "disk-console-input-isolation${S}中文终端污染父进程标准输入状态${S}test-disk-console${S}$RT/lib/storage.sh${S}mut_disk_console_input_isolation"
 "disk-console-no-receipt${S}终端正常退出就授权而不检查两次确认凭据${S}test-disk-console${S}$RT/lib/storage.sh${S}mut_disk_console_no_receipt"
@@ -102,9 +118,9 @@ MUTATIONS=(
 "raid-nodriver-as-fault${S}内核里没这张卡的驱动也判故障（§2-2 反向：我们缺能力却说客户的卡坏了）${S}test-hw-checks${S}$RT/lib/collect.sh${S}mut_raid_nodriver_as_fault"
 "gpu-stale-panel${S}退回 1.8.0：仪表盘继续显示掉卡前的缓存读数（现场看着卡还在满载跑）${S}test-screen-render${S}$RT/lib/ui.sh${S}mut_gpu_stale_panel"
 "dmesg-raw-dump${S}内核错误摘要退回「条数 + 内核断言原文」（读起来像 3018 个毛病，且没人看得懂）${S}test-hw-checks${S}$RT/lib/verify.sh${S}mut_dmesg_raw_dump"
-"pdf-expand-logs${S}打印样式不再折叠原始日志（一份报告转出来 179 页，171 页是日志）${S}test-report-render${S}$RT/report/generate_report.py${S}mut_pdf_expand_logs"
-"pdf-pre-overflow${S}打印样式不再让长行换行（长行冲出页面，右边整片被切掉）${S}test-report-render${S}$RT/report/generate_report.py${S}mut_pdf_pre_overflow"
-"pdf-flex-row${S}判定行在 PDF 里退回 flex（徽章/名称/详情叠印成一团）${S}test-report-render${S}$RT/report/generate_report.py${S}mut_pdf_flex_row"
+"pdf-expand-logs${S}打印样式不再折叠原始日志（一份报告转出来 179 页，171 页是日志）${S}test-report-render${S}$RT/report/report_i18n.py${S}mut_pdf_expand_logs"
+"pdf-pre-overflow${S}打印样式不再让长行换行（长行冲出页面，右边整片被切掉）${S}test-report-render${S}$RT/report/report_i18n.py${S}mut_pdf_pre_overflow"
+"pdf-flex-row${S}判定行在 PDF 里退回 flex（徽章/名称/详情叠印成一团）${S}test-report-render${S}$RT/report/report_i18n.py${S}mut_pdf_flex_row"
 "rapl-double${S}退回 1.8.2：同一个 RAPL package 域两条路径各算一遍（客户报告里的 CPU 功耗整整翻一倍）${S}test-hw-checks${S}$RT/lib/core.sh${S}mut_rapl_double"
 "psu-ac-overclaim${S}读不到任何交流输入传感器时照样写「交流输入…正常」（表里整列是破折号，文案却说核对过了）${S}test-hw-checks${S}$RT/lib/collect.sh${S}mut_psu_ac_overclaim"
 "psu-cap-raw${S}额定功率原样照抄 DMI（0xFFFF 印成「65535 W」，客户每台都要问一遍）${S}test-report-render${S}$RT/report/generate_report.py${S}mut_psu_cap_raw"
@@ -204,7 +220,7 @@ MUTATIONS=(
 "mem-scope-silent${S}内存报告删掉「本报告仅针对内存」（一个孤零零的 PASS 会被当成整机验收通过）${S}test-mem-edition${S}$RT/report/generate_mem_report.py${S}mut_mem_scope_silent"
 "mem-sn-empty-slots${S}空槽位也参与序列号比对（空槽占位符都是 NO DIMM，每台没插满的机器都判假货）${S}test-mem-edition${S}$RT/lib/memcheck.sh${S}mut_mem_sn_empty_slots"
 # ---- 1.10.1：逐条审完 1.9.9 / 1.10.0 现场报告之后加的 ----
-"full-scope-skips-confirm${S}全量档那道破坏性写确认也被当成已同意（不问就擦盘）${S}test-hw-checks${S}$RT/factory-test.sh${S}mut_full_scope_skips_confirm"
+"passive-scope-selftest${S}主动自检入口允许 full 或 info 带入确认状态${S}test-phase1${S}$RT/lib/collect.sh${S}mut_passive_scope_selftest"
 "disk-declined-keeps-running${S}硬盘专测没确认擦盘时悄悄跑完并打 PASS（那一项就是那一轮的全部意义）${S}test-hw-checks${S}$RT/factory-test.sh${S}mut_disk_declined_keeps_running"
 "nic-loopback-nolink-hw${S}没插网线时回环子项又算成硬件故障（mlx5 每个空口都刷一条「自检未通过」）${S}test-hw-checks${S}$RT/lib/network.sh${S}mut_nic_loopback_nolink_hw"
 "pcie-speed-without-load${S}没加载过的卡照样判速率（内存/硬盘专测里每张显卡都刷一条 2.5GT/s）${S}test-hw-checks${S}$RT/lib/collect.sh${S}mut_pcie_speed_without_load"
@@ -274,6 +290,12 @@ replace_line() {
     "$needle" "$new"
 }
 
+replace_exact_line() {
+  local f="$1" line="$2" new="$3"
+  [[ "$(grep -Fxc -- "$line" "$f")" == 1 ]] || { echo "整行锚点不唯一：$f"; return 1; }
+  _apply_awk "$f" '$0 == ENVIRON["MUT_NEEDLE"] { print ENVIRON["MUT_NEW"]; next } { print }' "$line" "$new"
+}
+
 delete_line() {
   local f="$1" needle="$2" n
   n="$(anchor_count "$f" "$needle")"
@@ -288,6 +310,102 @@ delete_line() {
 # 各条变异（函数名要和上面清单里的对上）
 # 每个函数只负责改文件，成功回 0、失败把原因打到 stdout
 # ================================================================
+mut_bmc_empty_temp() {
+  replace_line "$RT/lib/verify.sh" \
+    '      if (unit == "degrees C" && val + 0 == -60) next' \
+    '      # sentinel handled as ordinary reading'
+}
+
+mut_bmc_ns_breach() {
+  replace_line "$RT/lib/verify.sh" \
+    '      if (!isnum(val) || status ~ /^(ns|na|of)$/) next' \
+    '      if (!isnum(val)) next'
+}
+
+mut_bmc_real_nr() {
+  replace_line "$RT/lib/verify.sh" \
+    '      if (!isnum(val) || status ~ /^(ns|na|of)$/) next' \
+    '      if (!isnum(val) || status ~ /^(ns|na|of|nr)$/) next'
+}
+
+mut_gpu_gsp_pass() {
+  replace_line "$RT/lib/gpu_events.py" \
+    '        if "failed to wait for GFW boot complete" in line:' \
+    '        if False:'
+}
+
+mut_gpu_unsupported_fail() {
+  replace_line "$RT/lib/gpu_events.py" \
+    '        if key in unsupported and "lost" not in evidence:' \
+    '        if False:'
+}
+
+mut_bert_history_fail() {
+  replace_line "$RT/lib/verify.sh" \
+    '    result_add "verify_bert_${3}" "固件历史错误记录（BERT）" "$ST_WARN" \' \
+    '    result_add "verify_bert_${3}" "固件历史错误记录（BERT）" "$ST_FAIL" \'
+}
+
+mut_mce_ignored() {
+  replace_line "$RT/lib/verify.sh" \
+    '  local pattern='"'"'BERT: \[Hardware Error\]: Skipped [0-9]+ error records?([.]|$)'"'"'' \
+    '  local pattern='"'"'Hardware Error'"'"''
+}
+
+mut_full_active_disk() {
+  replace_line "$RT/lib/core.sh" \
+    '    stress_disk)                     allow="disk" ;;' \
+    '    stress_disk)                     allow="full disk" ;;'
+}
+
+mut_info_active_disk() {
+  replace_line "$RT/lib/core.sh" \
+    '    bench_disk)                      allow="disk" ;;' \
+    '    bench_disk)                      allow="disk info" ;;'
+}
+
+mut_disk_write_lost() {
+  replace_line "$RT/lib/core.sh" \
+    '    stress_disk)                     allow="disk" ;;' \
+    '    stress_disk)                     allow="" ;;'
+}
+
+mut_psn_accepted() {
+  replace_line "$RT/lib/core.sh" \
+    '      |"tbd by oem"|"not applicable"|"/psn/") return 0 ;;' \
+    '      |"tbd by oem"|"not applicable") return 0 ;;'
+}
+
+mut_psn_overmatch() {
+  replace_line "$RT/lib/core.sh" \
+    '      |"tbd by oem"|"not applicable"|"/psn/") return 0 ;;' \
+    '      |"tbd by oem"|"not applicable"|*psn*) return 0 ;;'
+}
+
+mut_customer_json_wear() {
+  replace_line "$RT/report/customer_export.py" \
+    '        hw_list.append(entry)' \
+    '        hw_list.append(dict(entry, power_on_hours=42))'
+}
+
+mut_customer_json_empty() {
+  replace_line "$RT/report/customer_export.py" \
+    '        "hardware": hw_list,' \
+    '        "hardware": [],'
+}
+
+mut_screen_event_leak() {
+  replace_line "$RT/lib/ui.sh" \
+    '    if FORBID_RE.search(code) or FORBID_RE.search(name):' \
+    '    if False:'
+}
+
+mut_screen_online_lost() {
+  replace_line "$RT/lib/ui.sh" \
+    'if upload.get("enabled") is True:' \
+    'if False:'
+}
+
 mut_ssh_source_exec_mode() {
   replace_line tools/customize/klburn-builder.py \
     '            member.mode = tracked_modes[member.name]' \
@@ -671,19 +789,19 @@ mut_dmesg_raw_dump() {
 # 既查源码里的规则在不在，也真转一次数页数。
 
 mut_pdf_expand_logs() {
-  replace_line "$RT/report/generate_report.py" \
+  replace_line "$RT/report/report_i18n.py" \
     '  details:not([open]) > *:not(summary){display:none !important}' \
     '  details:not([open]) > *:not(summary){display:block}'
 }
 
 mut_pdf_pre_overflow() {
-  replace_line "$RT/report/generate_report.py" \
+  replace_line "$RT/report/report_i18n.py" \
     '  pre{white-space:pre-wrap;word-break:break-all;overflow:visible;max-height:none}' \
     '  pre{overflow-x:auto}'
 }
 
 mut_pdf_flex_row() {
-  replace_line "$RT/report/generate_report.py" \
+  replace_line "$RT/report/report_i18n.py" \
     '  .result-row{display:block}' \
     '  .result-row{display:flex}'
 }
@@ -793,7 +911,7 @@ mut_result_tool_name() {
 # 1.8.4：「其他实测指标」的分组列退回内部键（mem / pcie / gpu0）。
 mut_metric_group_raw() {
   replace_line "$RT/report/generate_report.py" \
-    '                    ("分组", metric_group_cn(g)),' \
+    '                    ("分组", g if en else metric_group_cn(g)),' \
     '                    ("分组", g),'
 }
 
@@ -1047,8 +1165,8 @@ mut_bench_caliber_overwrite() {
 # 而且 lib/bench.sh 那句指路也就指向了一个不存在的小节。
 mut_bench_title_static() {
   replace_line "$RT/report/generate_report.py" \
-    '                title, way = "硬盘顺序读带宽", "顺序读"' \
-    '                title, way = "硬盘顺序读写带宽", "顺序读写"'
+    '                title, title_en, way = "硬盘顺序读带宽", "Sequential Read Disk Bandwidth", "顺序读"' \
+    '                title, title_en, way = "硬盘顺序读写带宽", "Sequential RW Disk Bandwidth", "顺序读写"'
 }
 
 # 性能基准整节的判据又把 bench 指标算进去。那几个指标在这一节里一格都不
@@ -1232,10 +1350,10 @@ mut_disk_scope_skips_confirm() {
 }
 
 # 全量档那一路的同款：不问就当已同意。
-mut_full_scope_skips_confirm() {
-  replace_line "$RT/factory-test.sh" \
-    "    if confirm_disk_write 120; then" \
-    "    if true; then"
+mut_passive_scope_selftest() {
+  replace_line "$RT/lib/collect.sh" \
+    '  [[ "${KLB_SCOPE:-}" == disk && "${DISK_CONFIRMED:-0}" == 1 ]] || return 0' \
+    '  [[ "${DISK_CONFIRMED:-0}" == 1 ]] || return 0'
 }
 
 # 1.10.1：硬盘专测没确认擦盘时，**悄悄跳过继续跑完**，报告照打绿色 PASS。
@@ -1251,7 +1369,7 @@ mut_disk_declined_keeps_running() {
 # 「仅导出硬件信息」那一档打出和全量测试一模一样的绿色 PASS。
 # 那一轮一个压测都没跑、一个部件都没验过 —— 这是把"没测"包装成"通过"。
 mut_info_scope_green_pass() {
-  replace_line "$RT/report/generate_report.py" \
+  replace_exact_line "$RT/report/generate_report.py" \
     '    if overall == "PASS" and scope == "info":' \
     '    if False:'
 }
@@ -1260,7 +1378,7 @@ mut_info_scope_green_pass() {
 # 现场真跑出来过（破坏性写确认等了 120 秒无人应答，按默认跳过）——
 # 和 info 档、和"部件不在这台机器上"是同一类：把"没测"包装成"通过"。
 mut_scope_burn_skipped_green_pass() {
-  replace_line "$RT/report/generate_report.py" \
+  replace_exact_line "$RT/report/generate_report.py" \
     '    elif overall == "PASS" and target_burn_skipped:' \
     '    elif False:'
 }
@@ -1512,7 +1630,7 @@ mut_flops_only_best() {
 # 下面还写着"本轮只对显卡做了压力测试与专项诊断"。
 mut_scope_missing_as_pass() {
   replace_line "$RT/factory-test.sh" \
-    'if [[ "$KLB_SCOPE" == "gpu" ]] && (( GPU_USABLE == 0 )); then' \
+    'if [[ "$KLB_SCOPE" == "gpu" ]] && (( GPU_PRESENT == 0 )); then' \
     'if false; then'
 }
 
@@ -1520,7 +1638,7 @@ mut_scope_missing_as_pass() {
 # 那句话说的是**这台机器有毛病** —— 而它只是没装显卡，本身一点问题都没有。
 # 一号红线的反向踩法：不是漏判，是把好机器拦在出货前。
 mut_scope_missing_blames_hw() {
-  replace_line "$RT/report/generate_report.py" \
+  replace_exact_line "$RT/report/generate_report.py" \
     '    elif scope_missing:' \
     '    elif False:'
 }
@@ -1537,13 +1655,14 @@ mut_selftest_fail_as_pass() {
 # 发起了自检却没人读结果。盘在后台老老实实跑了一遍短自检，结论没人看 ——
 # 加了工具却不看它说什么，等于没加。
 mut_selftest_never_read() {
-  delete_line "$RT/lib/verify.sh" '  verify_disk_selftest'
+  delete_line "$RT/lib/verify.sh" '&& verify_disk_selftest'
 }
 
 # 网卡自检排到拉链路之后。offline 自检会把链路踢下去，后面 DHCP 拿到的
 # 是一个刚被自己踢掉的链路 —— 一台网口完全正常的机器被判成"网口不通"。
 mut_nic_selftest_after_linkup() {
-  delete_line "$RT/lib/collect.sh" '  check_nic_selftest  # 定义在 lib/network.sh'
+  delete_line "$RT/lib/collect.sh" '    check_nic_selftest' || return 1
+  replace_exact_line "$RT/lib/collect.sh" '    net_link_up_all' $'    net_link_up_all\n    check_nic_selftest'
 }
 
 # 网卡自检只读总结论、不拆子项 —— 1.9.3 之前就是这样。
@@ -1578,7 +1697,7 @@ mut_onboard_nic_placeholder_as_off() {
 # 会被判 FAIL。这是二号红线（分不清的东西不该去染客户的结论）。
 mut_bmc_zero_as_fail() {
   replace_line "$RT/lib/verify.sh" \
-    '      if (lvl == "crit" && v == 0) lvl = "zero"' \
+    '      if (lvl == "crit" && v == 0 && (status != "nr" || on_noac_psu(name))) lvl = "zero"' \
     '      if (0) lvl = "zero"'
 }
 
@@ -1594,7 +1713,7 @@ mut_bmc_judge_pre_snapshot() {
 # 混进来就会把 PWR_Button / CPU0_Status 判成异常 —— 和 1.8.3 电源那次同一课。
 mut_bmc_discrete_mixed_in() {
   replace_line "$RT/lib/verify.sh" \
-    '      if (!isnum(val)) next' \
+    '      if (!isnum(val) || status ~ /^(ns|na|of)$/) next' \
     '      if (!isnum(val)) { val = 0; lcr = 1; lnc = 1 }'
 }
 
@@ -1727,6 +1846,14 @@ SNAP="$POOL/.snapshot"
 #   CAUGHT|<id>|<suite>|
 #   ESCAPED|<id>|<suite>|
 #   BROKEN|<id>|<suite>|<原因>
+run_suite() {
+  if [[ "$1" == test-phase1 ]]; then
+    python3 -B tests/test-phase1.py
+  else
+    bash "./tests/$1.sh"
+  fi
+}
+
 run_one() {
   local id="$1" _desc="$2" suite="$3" target="$4" fn="$5"
   local w="$POOL/$id"
@@ -1749,7 +1876,7 @@ run_one() {
   fi
 
   # 跑对应的套件，**必须**非零退出
-  if ( cd "$w" && ./tests/"$suite".sh >/dev/null 2>&1 ); then
+  if ( cd "$w" && run_suite "$suite" >/dev/null 2>&1 ); then
     printf 'ESCAPED|%s|%s|\n' "$id" "$suite"
   else
     printf 'CAUGHT|%s|%s|\n' "$id" "$suite"
@@ -1794,7 +1921,7 @@ while IFS= read -r s; do [[ -n "$s" ]] && SUITES_USED+=("$s"); done < <(
 
 BASE_BAD=()
 for s in "${SUITES_USED[@]:-}"; do
-  if ( cd "$BASE" && ./tests/"$s".sh >/dev/null 2>&1 ); then
+  if ( cd "$BASE" && run_suite "$s" >/dev/null 2>&1 ); then
     printf '  \033[32mOK\033[0m   %s\n' "$s"
   else
     printf '  \033[31mFAIL\033[0m %s —— 干净副本里它就是红的\n' "$s"

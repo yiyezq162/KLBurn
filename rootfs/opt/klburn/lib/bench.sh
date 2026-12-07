@@ -1122,7 +1122,7 @@ bench_all() {
     bench_gpu_p2p
   fi
   scope_runs bench_cpu  && bench_cpu_flops
-  scope_runs bench_disk && bench_disk_bandwidth "$write_ok"
+  (( write_ok == 1 )) && scope_runs bench_disk && bench_disk_bandwidth "$write_ok"
   # 上面几条是 `判断 && 命令` 的形式，最后一条不成立时整个函数会返回非零。
   # 主流程没开 set -e，所以不会中断，但返回码会误导调用方 —— 显式收口。
   return 0

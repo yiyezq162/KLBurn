@@ -184,7 +184,7 @@ net_release() {{ :; }}
         result = self.bash(f'RAW_DIR={self.run_dir}/raw; platform_upload_run {self.run_dir}; '
                            'echo "rc=$? state=$PLATFORM_UPLOAD_STATE"; platform_upload_line', self.config)
         self.assertIn("rc=0 state=done", result.stdout, result.stderr)
-        self.assertIn("uploaded to the KLBurn platform", result.stdout)
+        self.assertEqual(result.stdout.strip(), "rc=0 state=done")
         self.assertTrue(FakePortal.state["complete"])
         self.assertEqual((self.base / "dhcp-raw-dir").read_text().strip(), "/tmp")
 
@@ -193,7 +193,7 @@ net_release() {{ :; }}
         result = self.bash(f'platform_upload_run {self.run_dir}; echo "rc=$? state=$PLATFORM_UPLOAD_STATE"; '
                            'platform_upload_line', self.config)
         self.assertIn("rc=1 state=failed", result.stdout, result.stderr)
-        self.assertIn("NOT uploaded (platform refused the upload token", result.stdout)
+        self.assertEqual(result.stdout.strip(), "rc=1 state=failed")
         self.assertFalse((self.run_dir / "results.jsonl").read_text().count("upload"))
 
 

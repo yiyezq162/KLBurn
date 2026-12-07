@@ -47,6 +47,8 @@ collect_system() {
 
   if [[ -s "$RAW_DIR/dmidecode.txt" ]] && ! grep -qi 'permission denied\|command not found' "$RAW_DIR/dmidecode.txt"; then
     result_add "collect_system" "硬件信息采集" "$ST_PASS" "主板/BIOS/CPU/内存信息采集完成" "raw/dmidecode.txt"
+  elif [[ "${KLB_SCOPE:-}" == info ]]; then
+    result_add "collect_system" "硬件信息采集" "$ST_SKIP" "未取得主板 BIOS 清单。" "raw/dmidecode.txt"
   else
     result_add "collect_system" "硬件信息采集" "$ST_FAIL" "未能读取主板 BIOS 记录的硬件信息" "raw/dmidecode.txt"
   fi
@@ -189,8 +191,57 @@ megaraid_pd_candidates() {
 # 必须真读一次才算数。
 megaraid_pd_probe() {
   local dev="$1" n="$2" out
-  out="$(timeout 10 smartctl -i -d "megaraid,$n" "$dev" 2>/dev/null)" || true
-  grep -qiE '^(Device Model|Model Number|Product|Serial Number|Vendor):' <<<"$out"
+  local dtype
+  for dtype in "megaraid,$n" "sat+megaraid,$n"; do
+    out="$(timeout 10 smartctl -i -d "$dtype" "$dev" 2>/dev/null)" || true
+    grep -qiE '^(Device Model|Model Number|Product|Serial Number|Vendor):' <<<"$out" && return 0
+  done
+  return 1
+}
+# Use an existing controller management node on a host that owns a selected
+# logical disk. Never pass a physical-disk address to a self-test or fio.
+raid_scan_targets() {
+  local root="${KLBURN_SYSFS:-/sys}" dev host driver hosts=" " kind node sg type
+  local first last n out deadline idx prefix
+  local -a nodes
+  for dev in "${DISK_SMART[@]}"; do
+    host="$(disk_scsi_host "${dev##*/}" "$root")"
+    [[ -n "$host" && "$hosts" != *" $host "* ]] || continue
+    hosts+="$host "
+    driver="$(scsi_host_driver "$host" "$root")"
+    first=0; last=15; node=""
+    case "$driver" in
+      hpsa|hpahcisr|smartpqi|arcmsr)
+        kind=cciss; type=12
+        if [[ "$driver" == arcmsr ]]; then kind=areca; type=3; first=1; last=24; fi
+        for sg in "$root"/class/scsi_generic/sg*/device; do
+          [[ -r "$sg/type" && "$(<"$sg/type")" == "$type" ]] || continue
+          [[ "$(readlink -f "$sg")" == */host"${host}"/* ]] || continue
+          node="${sg%/device}"; node="/dev/${node##*/}"; break
+        done ;;
+      cciss)
+        [[ "$dev" =~ ^/dev/cciss/c[0-9]+d[0-9]+$ ]] || continue
+        node="$dev"; kind=cciss ;;
+      3w-9xxx|3w-sas|3w-xxxx)
+        kind=3ware; last=31
+        case "$driver" in 3w-9xxx) prefix=twa ;; 3w-sas) prefix=twl ;; *) prefix=twe ;; esac
+        nodes=(/dev/"$prefix"[0-9]*)
+        # No controller number can safely be inferred on a multi-controller host.
+        (( ${#nodes[@]} == 1 )) || continue
+        node="${nodes[0]}"
+        [[ -c "$node" ]] || continue ;;
+      *) continue ;;
+    esac
+    [[ -c "$node" || -b "$node" ]] || continue
+    deadline=$(( SECONDS + 30 ))
+    for (( n=first; n<=last && SECONDS<deadline; n++ )); do
+      out="$(timeout -k 1 4 smartctl -i -d "$kind,$n" "$node" 2>/dev/null)" || true
+      if grep -qiE '^(Device Model|Model Number|Product|Serial Number):' <<<"$out"; then
+        idx="${node##*/}-$kind-$n"
+        printf '%s|%s|%s\n' "$idx" "$node" "$kind,$n"
+      fi
+    done
+  done
 }
 
 # megaraid_pd_ids <块设备> -> 确认可读的物理盘设备号，每行一个
@@ -232,10 +283,11 @@ megaraid_pd_ids() {
 #   sda|/dev/sda|                 普通盘 / 逻辑盘
 #   sda-pd8|/dev/sda|megaraid,8   阵列卡后面那块物理盘
 SMART_TARGETS=()
+DISK_SELFTEST_STARTED=()
 
 smart_targets_build() {
   SMART_TARGETS=()
-  local dev base n
+  local dev base n item
   for dev in "${DISK_SMART[@]:-}"; do
     [[ -n "$dev" ]] || continue
     base="$(basename "$dev")"
@@ -246,6 +298,9 @@ smart_targets_build() {
       SMART_TARGETS+=("${base}-pd${n}|${dev}|megaraid,${n}")
     done < <(megaraid_pd_ids "$dev")
   done
+  if have smartctl && (( ${#DISK_SMART[@]} )); then
+    while IFS= read -r item; do SMART_TARGETS+=("$item"); done < <(raid_scan_targets | sort -u)
+  fi
 }
 
 # 采集目标的 key 列表。verify.sh 用它做前后对比，别再各自去 basename。
@@ -281,16 +336,19 @@ smart_target_keys() {
 #    跑得完的概率最大；跑不完（或者被硬盘压测打断）一律 SKIP，不判 FAIL。
 # ⚠️ `-d` 必须和 collect_smart 读通那次用同一个，所以读的是它落下的 .dtype。
 disk_selftest_start() {
+  [[ "${KLB_SCOPE:-}" == disk && "${DISK_CONFIRMED:-0}" == 1 ]] || return 0
   have smartctl || return 0
   (( ${#SMART_TARGETS[@]} > 0 )) || return 0
 
   info "Starting on-disk short self-test on ${#SMART_TARGETS[@]} device(s) ..."
   local log="$RAW_DIR/smart-selftest-start.txt"
   : > "$log"
-  local item key dev dtype t
+  local item key dev dtype t rc
+  DISK_SELFTEST_STARTED=()
   for item in "${SMART_TARGETS[@]:-}"; do
     [[ -n "$item" ]] || continue
     IFS='|' read -r key dev dtype <<< "$item"
+    [[ " ${DISK_CAND[*]} " == *" $dev "* && -z "$dtype" ]] || continue
     t="$(cat "$RAW_DIR/smart-pre/${key}.dtype" 2>/dev/null || true)"
     {
       printf '===== %s (%s%s) =====\n' "$key" "$dev" "${t:+ -d $t}"
@@ -299,6 +357,8 @@ disk_selftest_start() {
       else
         timeout 60 smartctl -t short "$dev" 2>&1
       fi
+      rc=$?
+      (( (rc & 7) != 0 )) || DISK_SELFTEST_STARTED+=("$key")
       printf '\n'
     } >> "$log"
   done
@@ -325,7 +385,8 @@ collect_smart() {
     #   普通盘     先自动识别，不行再试 SAT（阵列卡直通 / USB 桥接常见）
     #   阵列卡后端 先 megaraid 透传，SATA 盘还要再套一层 sat
     if [[ -n "$dtype" ]]; then
-      types=("$dtype" "sat+$dtype")
+      types=("$dtype")
+      [[ "$dtype" != megaraid,* ]] || types+=("sat+$dtype")
     else
       types=("" "sat")
     fi
@@ -360,7 +421,7 @@ collect_smart() {
   if [[ "$phase" == "pre" ]]; then
     capture_json "nvme-list.json" nvme list -o json
     capture "nvme-list.txt"  nvme list
-    capture "lsblk.txt"      lsblk -o NAME,PATH,SIZE,TYPE,TRAN,ROTA,MODEL,SERIAL,FSTYPE,MOUNTPOINT
+    capture "lsblk.txt"      lsblk -o NAME,PATH,SIZE,TYPE,TRAN,ROTA,MODEL,REV,SERIAL,FSTYPE,MOUNTPOINT
 
     local n_pd=0
     for item in "${SMART_TARGETS[@]:-}"; do
@@ -604,6 +665,7 @@ collect_raid() {
     done
   fi
 
+  [[ "${KLB_SCOPE:-}" != info ]] || return 0
   if (( hit )); then
     result_add "collect_raid" "阵列卡" "$ST_PASS" \
       "已采集阵列卡型号、固件版本与逻辑盘状态。阵列卡不做压力测试。" "$ref"
@@ -735,8 +797,10 @@ collect_nic() {
 collect_ipmi() {
   info "Collecting IPMI sensors and SEL ..."
 
-  modprobe ipmi_devintf >/dev/null 2>&1 || true
-  modprobe ipmi_si      >/dev/null 2>&1 || true
+  if [[ "${KLB_SCOPE:-}" != info ]]; then
+    modprobe ipmi_devintf >/dev/null 2>&1 || true
+    modprobe ipmi_si      >/dev/null 2>&1 || true
+  fi
   sleep 1
 
   capture -t 60 "ipmi-mcinfo.txt" ipmitool mc info
@@ -877,7 +941,7 @@ dmi_psu_list() {
       split("to be filled by o.e.m.|not specified|default string|none|unknown" \
             "|n/a|na|no dimm|not present|empty|o.e.m.|system manufacturer" \
             "|system product name|system serial number|0123456789" \
-            "|<bad index>|<out of spec>|-|--|tbd by oem|not applicable", _b, "|")
+            "|<bad index>|<out of spec>|-|--|tbd by oem|not applicable|/psn/", _b, "|")
       for (_i in _b) BOGUS[_b[_i]] = 1
     }
     function junk(s) {
@@ -1959,12 +2023,17 @@ collect_deep() {
 
   # ---- CPU 特性位 / MSR ----
   capture -t 30 "deep/cpuid.txt" cpuid -1
-  modprobe msr >/dev/null 2>&1 || true
+  if [[ "${KLB_SCOPE:-}" != info ]]; then
+    modprobe msr >/dev/null 2>&1 || true
+  fi
   # MSR_PKG_ENERGY_STATUS(0x611) / MSR_TEMPERATURE_TARGET(0x1a2) / MSR_PKG_POWER_LIMIT(0x610)
   # 只读不写。读不到（AMD 平台 MSR 号不同、或者内核禁了 msr）就是读不到，不影响任何判定。
   capture -t 20 "deep/msr-power.txt" rdmsr -a 0x611
   capture -t 20 "deep/msr-tjmax.txt" rdmsr -a 0x1a2
   capture -t 20 "deep/msr-pkg-power-limit.txt" rdmsr 0x610
+  if grep -Eq '^vendor_id[[:space:]]*: GenuineIntel' /proc/cpuinfo; then
+    capture -t 20 "deep/msr-power-unit.txt" rdmsr 0x606
+  fi
 
   # ---- RAPL 功耗域清单 ----
   # 报告里那条封装功耗曲线读的就是这些目录。1.8.2 之前同一个 package 域被
@@ -2023,7 +2092,9 @@ collect_deep() {
   result_add "collect_deep" "扩展信息留档" "$ST_PASS" \
     "已完整保存本机的固件版本、插槽、传感器、存储与网络设备的详细参数，供日后追溯。" ""
 
-  collect_fwts
+  if scope_runs verify_common; then
+    collect_fwts
+  fi
 }
 
 # ---------------------------------------------------------------- 固件自检
@@ -2081,9 +2152,11 @@ collect_fwts() {
 # ---------------------------------------------------------------- 温度传感器
 collect_sensors() {
   # 常见 CPU 温度驱动，先尝试加载
-  modprobe coretemp >/dev/null 2>&1 || true   # Intel
-  modprobe k10temp  >/dev/null 2>&1 || true   # AMD
-  modprobe nct6775  >/dev/null 2>&1 || true
+  if [[ "${KLB_SCOPE:-}" != info ]]; then
+    modprobe coretemp >/dev/null 2>&1 || true   # Intel
+    modprobe k10temp  >/dev/null 2>&1 || true   # AMD
+    modprobe nct6775  >/dev/null 2>&1 || true
+  fi
   sleep 1
   capture "sensors.txt"  sensors
   capture_json "sensors.json" sensors -j
@@ -2105,29 +2178,46 @@ collect_all() {
   #
   # 只在会去读结果的范围里发起（见 core.sh 的 scope_runs）：CPU 专测那一轮
   # 没有 verify_disk_selftest，发起了也没人看 —— 白让盘转一遍。
-  scope_runs verify_disk && disk_selftest_start
+  [[ "$KLB_SCOPE" == disk && "${DISK_CONFIRMED:-0}" == 1 ]] && disk_selftest_start
   # 网卡自己的自检要在**把口拉起来之前**跑：offline 自检会把链路踢下去，
   # 排在后面的话 DHCP 那一步会拿到一个刚被自己踢掉的链路。
-  check_nic_selftest  # 定义在 lib/network.sh
-  # 顺序有讲究：网口是 down 的时候 ethtool 报的速率/链路状态是假的
-  # （插着网线也报 Unknown!/no），所以先把口拉起来再采集，最后才做连通性测试。
-  net_link_up_all     # 定义在 lib/network.sh
-  # LLDP 邻居要有 daemon 在收才有。**必须排在 net_link_up_all 之后**
-  # （口是 down 的时候收不到任何通告），而且要尽早起 —— 交换机一般 30 秒
-  # 才发一次，起晚了到 collect_deep 那一步还没收到东西。
-  lldp_start          # 定义在 lib/network.sh
+  if scope_runs nic; then
+    check_nic_selftest
+    net_link_up_all
+    lldp_start
+  fi
   collect_nic
   check_nic_speed     # 读的是 collect_nic 落下的 ethtool 输出，必须排在它后面
-  net_test
+  if scope_runs nic; then
+    net_test
+    start_live_upload
+  fi
   collect_ipmi
+  SERIAL="$(get_serial)"
+  if [[ "${IPMI_OK:-0}" == 1 && "${KLB_SCOPE:-}" =~ ^(cpu|full)$ ]]; then
+    BMC_LIVE_FILE="${KLBURN_RUNTIME_DIR:-/run/klburn}/${CLIENT_RUN_ID}.sensors"
+    (
+      while :; do
+        if timeout -k 2 12 ipmitool sensor list > "${BMC_LIVE_FILE}.tmp" 2>/dev/null; then
+          mv "${BMC_LIVE_FILE}.tmp" "$BMC_LIVE_FILE"
+        fi
+        sleep 30
+      done
+    ) &
+    BMC_SAMPLER_PID=$!
+  fi
   # collect_raid 和 check_psu 都要用 collect_ipmi 采到的 BMC 传感器数据交叉验证，
   # 必须放在它后面
   collect_raid
-  check_psu
+  if [[ "${KLB_SCOPE:-}" != info ]]; then
+    check_psu
+  fi
   gpu_detect          # 定义在 lib/gpu.sh
   # 深度留档放在最后：它要用到前面所有阶段的结果（DISK_SMART / IPMI_OK / GPU_USABLE），
   # 而且只往 raw/ 里落数据、不产生判定，排在末尾对流程没有任何影响。
   collect_deep
+  python3 -I "${BASH_SOURCE[0]%/*}/inventory.py" inventory "$RAW_DIR" > "$RAW_DIR/inventory.json.tmp" &&
+    mv "$RAW_DIR/inventory.json.tmp" "$RAW_DIR/inventory.json"
   # 计数器基线。**必须在压测开始之前取**，测后减它才是"压测逼出来的"。
   # 三样都是内核自带的 sysfs 计数器，不依赖任何工具。
   collect_counters "pre"
@@ -2135,5 +2225,7 @@ collect_all() {
   # 定义在 lib/verify.sh，但故意在这里（PHASE 1 末尾）调用而不是放进 verify_all：
   # 它扫的就是上面这份 dmesg-pre，而且现场应该在开始压测之前就知道机器有没有硬伤，
   # 不该白等 30 分钟跑完才看到。
-  verify_dmesg_boot
+  if scope_runs verify_common; then
+    verify_dmesg_boot
+  fi
 }

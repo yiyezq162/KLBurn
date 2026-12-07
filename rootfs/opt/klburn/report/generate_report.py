@@ -19,6 +19,25 @@ import re
 import sys
 from collections import OrderedDict, defaultdict
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from customer_export import (  # noqa: E402
+    build_customer_payload,
+    embed_customer_json_script,
+    parse_size_bytes,
+    write_customer_json,
+)
+from qr_svg import qr_svg  # noqa: E402
+from report_i18n import (  # noqa: E402
+    EN_PROFILE,
+    EN_SCOPE,
+    EN_SCOPE_COVER,
+    R1_CSS,
+    is_clock_invalid,
+    normalize_lang,
+    translate_key,
+    translate_val,
+)
+
 # ============================================================ 小工具
 
 def read_text(path, default=""):
@@ -85,8 +104,9 @@ BOGUS = {
     "<bad index>", "<out of spec>",
     # smartctl 对读不到的字段给的就是一个横杠
     "-", "--",
-    # 真机 out 目录里见过的：TBD by OEM 经 get_serial 的 tr -cd 会变成 TBDbyOEM
-    "tbd by oem", "not applicable",
+    # 真机 out 目录里见过的：TBD by OEM 经 get_serial 的 tr -cd 会变成 TBDbyOEM；
+    # /psn/ 是部分国产/OEM 主板未烧录序列号时的字面占位。
+    "tbd by oem", "not applicable", "/psn/",
 }
 
 
@@ -353,7 +373,7 @@ SCOPE_KEEP = {
     "mem":  frozenset(("verify_ecc", "check_mem_cap", "check_dimm_uniform")),
     "gpu":  frozenset(("gpu_detect", "check_gpu_uniform", "check_gpu_ecc",
                        "check_gpu_ecc_aggregate", "check_gpu_remap",
-                       "check_gpu_load")),
+                       "check_gpu_load", "verify_gpu_adapter")),
     "disk": frozenset(("collect_disk", "collect_raid", "check_disk_uniform",
                        "verify_smart", "verify_disk_temp", "verify_disk_selftest")),
 }
@@ -402,6 +422,13 @@ def fmt_dur(sec):
 
 # ============================================================ dmidecode 解析
 
+_BARE_DMI_TYPES = frozenset((
+    "System Information", "Base Board Information", "BIOS Information",
+    "Chassis Information", "Processor Information", "Memory Device",
+    "System Power Supply",
+))
+
+
 def parse_dmidecode(text):
     """返回 [{'type': 'Memory Device', 'props': {...}}, ...]"""
     blocks = []
@@ -413,15 +440,25 @@ def parse_dmidecode(text):
             blocks.append(cur)
             expect_type = True
             continue
+        stripped = raw.strip()
+        if not raw.startswith(("\t", " ")) and stripped in _BARE_DMI_TYPES:
+            if cur is not None and expect_type:
+                cur["type"] = stripped
+                expect_type = False
+            else:
+                cur = {"type": stripped, "props": OrderedDict()}
+                blocks.append(cur)
+                expect_type = False
+            continue
         if cur is None:
             continue
         if expect_type:
-            if raw.strip():
-                cur["type"] = raw.strip()
+            if stripped:
+                cur["type"] = stripped
                 expect_type = False
             continue
-        if raw.startswith(("\t", "    ")) and ":" in raw:
-            k, _, v = raw.strip().partition(":")
+        if raw.startswith(("\t", " ")) and ":" in raw:
+            k, _, v = stripped.partition(":")
             cur["props"][k.strip()] = v.strip()
     return blocks
 
@@ -442,7 +479,7 @@ PALETTE = ["#2f6fd0", "#d9534f", "#5cb85c", "#f0ad4e", "#8e5bd0",
 
 
 def svg_line_chart(series, y_label="", y_suffix="", width=880, height=280,
-                   y_min=None, y_max=None):
+                   y_min=None, y_max=None, lang="zh"):
     """
     series: [(label, [数值, ...]), ...]  —— x 轴按采样序号等距
     返回一段 <svg>，纯手写，不依赖任何图表库。
@@ -450,13 +487,35 @@ def svg_line_chart(series, y_label="", y_suffix="", width=880, height=280,
     series = [(lab, [v for v in vals if v is not None]) for lab, vals in series]
     series = [(lab, vals) for lab, vals in series if len(vals) >= 2]
     if not series:
-        return '<p class="muted">（无采样数据）</p>'
+        return '<p class="muted">%s</p>' % ("(No sample data)" if lang == "en" else "（无采样数据）")
 
-    # pad_l 是留给 Y 轴刻度文字的宽度。刻度用 text-anchor="end" 贴着 pad_l-8 画，
-    # 所以它必须容得下最长的一条刻度（"28935MB" / "3000MHz" 这种 7 个字符）。
-    # 58 太紧，1.8.0 转 PDF 时最左边一列被切掉了半个字。
-    pad_l, pad_r, pad_t, pad_b = 70, 16, 16, 34
+    # 先排好图例行，把 pad_t 留足，彻底避免 8 卡多行图例压住曲线顶部或向右溢出。
+    pad_l, pad_r, pad_b = 70, 16, 34
     plot_w = width - pad_l - pad_r
+
+    def _est_px(s):
+        return sum(11.2 if ord(ch) > 127 else 6.6 for ch in s)
+
+    leg_items = []
+    for idx, (label, vals) in enumerate(series):
+        color = PALETTE[idx % len(PALETTE)]
+        peak = max(vals)
+        txt = ("%s (Peak %.0f%s)" if lang == "en" else "%s (峰值 %.0f%s)") % (label, peak, y_suffix)
+        leg_items.append((color, txt, 16 + max(72.0, _est_px(txt) + 14)))
+
+    leg_rows = [[]]
+    cur_x = 0.0
+    for item in leg_items:
+        w_it = item[2]
+        if leg_rows[-1] and cur_x + w_it > plot_w:
+            leg_rows.append([])
+            cur_x = 0.0
+        leg_rows[-1].append((cur_x, item[0], item[1]))
+        cur_x += w_it
+
+    leg_h = len(leg_rows) * 16
+    pad_t = 14 + leg_h + 12
+    height = max(height, pad_t + 195 + pad_b)
     plot_h = height - pad_t - pad_b
 
     all_vals = [v for _, vals in series for v in vals]
@@ -488,8 +547,8 @@ def svg_line_chart(series, y_label="", y_suffix="", width=880, height=280,
     # （转换时会打 "Ignored fill:#8a9099"），于是刻度文字退回默认字号 16px，
     # 一下子撑爆 pad_l 预留的宽度，最左边被裁掉半个字。
     # 写成属性，两边都对；CSS 里那几条留着不冲突（属性优先级更低，但值一样）。
-    GRID = 'stroke="#eef0f3" stroke-width="1"'
-    AXIS = 'font-size="11" fill="#8a9099" font-family="sans-serif"'
+    GRID = 'stroke="#cbd5e1" stroke-width="1" stroke-dasharray="3,3"'
+    AXIS = 'font-size="11" fill="#64748b" font-family="sans-serif"'
 
     # 网格 + Y 轴刻度
     for i in range(5):
@@ -502,10 +561,10 @@ def svg_line_chart(series, y_label="", y_suffix="", width=880, height=280,
                         ("%.0f" % v) if abs(v) >= 10 else ("%.1f" % v), y_suffix))
 
     # X 轴标注（起止）
-    parts.append('<text x="%.1f" y="%.1f" class="axis" %s>采样开始</text>'
-                 % (pad_l, height - 10, AXIS))
-    parts.append('<text x="%.1f" y="%.1f" class="axis" %s text-anchor="end">采样结束</text>'
-                 % (width - pad_r, height - 10, AXIS))
+    parts.append('<text x="%.1f" y="%.1f" class="axis" %s>%s</text>'
+                 % (pad_l, height - 10, AXIS, "Start" if lang == "en" else "采样开始"))
+    parts.append('<text x="%.1f" y="%.1f" class="axis" %s text-anchor="end">%s</text>'
+                 % (width - pad_r, height - 10, AXIS, "End" if lang == "en" else "采样结束"))
     if y_label:
         parts.append('<text x="6" y="12" class="axis" %s>%s</text>' % (AXIS, E(y_label)))
 
@@ -514,22 +573,30 @@ def svg_line_chart(series, y_label="", y_suffix="", width=880, height=280,
         pts = " ".join("%.1f,%.1f" % (px(i, len(vals)), py(v)) for i, v in enumerate(vals))
         parts.append('<polyline points="%s" fill="none" stroke="%s" stroke-width="2" '
                      'stroke-linejoin="round"/>' % (pts, color))
+        # Peak callout dot & label
+        peak_i = max(range(len(vals)), key=lambda i: vals[i])
+        peak_v = vals[peak_i]
+        cx, cy = px(peak_i, len(vals)), py(peak_v)
+        parts.append('<circle cx="%.1f" cy="%.1f" r="3.5" fill="%s" stroke="#fff" stroke-width="1.2"/>'
+                     % (cx, cy, color))
+        anchor = "end" if cx > width - 80 else "start"
+        tx = cx - 6 if anchor == "end" else cx + 6
+        ty = max(pad_t + 12, cy - 6)
+        pv_txt = ("%.0f" % peak_v) if abs(peak_v) >= 10 else ("%.1f" % peak_v)
+        parts.append('<text x="%.1f" y="%.1f" text-anchor="%s" font-size="10.5" font-weight="700" '
+                     'fill="%s" font-family="sans-serif">%s%s</text>'
+                     % (tx, ty, anchor, color, pv_txt, y_suffix))
 
-    # 图例
-    lx = pad_l
-    for idx, (label, vals) in enumerate(series):
-        color = PALETTE[idx % len(PALETTE)]
-        peak = max(vals)
-        txt = "%s (峰值 %.0f%s)" % (label, peak, y_suffix)
-        parts.append('<rect x="%.1f" y="%.1f" width="10" height="10" fill="%s"/>'
-                     % (lx, pad_t - 2, color))
-        parts.append('<text x="%.1f" y="%.1f" class="legend" '
-                     'font-size="11" fill="#333" font-family="sans-serif">%s</text>'
-                     % (lx + 14, pad_t + 7, E(txt)))
-        lx += 14 + max(90, len(txt) * 7.2)
-        if lx > width - 120:
-            lx = pad_l
-            pad_t += 14
+    # 图例（位于绘图区上方预留带内，绝不压曲线、不超右边距）
+    for r_i, r_items in enumerate(leg_rows):
+        ly = 12 + r_i * 16
+        for ox, color, txt in r_items:
+            lx = pad_l + ox
+            parts.append('<rect x="%.1f" y="%.1f" width="10" height="10" rx="2" fill="%s"/>'
+                         % (lx, ly, color))
+            parts.append('<text x="%.1f" y="%.1f" class="legend" '
+                         'font-size="11" fill="#1e293b" font-family="sans-serif">%s</text>'
+                         % (lx + 14, ly + 9, E(txt)))
 
     parts.append("</svg>")
     return "".join(parts)
@@ -542,10 +609,40 @@ class Data(object):
         self.run_dir = run_dir
         self.raw = os.path.join(run_dir, "raw")
         self.meta = read_json(os.path.join(run_dir, "meta.json"))
+        self.manifest = read_json(os.path.join(run_dir, "run_manifest.json"))
+        self.inventory = read_json(os.path.join(self.raw, "inventory.json"))
         self.results = read_jsonl(os.path.join(run_dir, "results.jsonl"))
         self.metrics = read_jsonl(os.path.join(run_dir, "metrics.jsonl"))
-        self.dmi = parse_dmidecode(read_text(os.path.join(self.raw, "dmidecode.txt")))
+        dmi_text = read_text(os.path.join(self.raw, "dmidecode.txt"))
+        if not dmi_text.strip():
+            parts = [
+                read_text(os.path.join(self.raw, fn))
+                for fn in ("dmidecode-system.txt", "dmidecode-cpu.txt",
+                           "dmidecode-memory.txt", "dmidecode-psu.txt")
+            ]
+            dmi_text = "\n\n".join(p for p in parts if p.strip())
+        self.dmi = parse_dmidecode(dmi_text)
         self._sensors = None
+
+    def share_url(self):
+        url = str(self.meta.get("share_url") or self.manifest.get("share_url") or "").strip()
+        return url if url.startswith(("https://", "http://")) else ""
+
+    def fru_system_serial(self):
+        txt = read_text(self.rawpath("ipmi-fru.txt"))
+        if not txt:
+            return None
+        for blk in re.split(r"(?im)^\s*FRU Device Description\s*:\s*", txt)[1:]:
+            head = blk.splitlines()[0].lower() if blk.splitlines() else ""
+            if "psu" in head or "power" in head:
+                continue
+            for key in ("Product Serial", "Board Serial"):
+                m = re.search(r"^\s*%s\s*:\s*(.+)$" % re.escape(key), blk, re.M)
+                if m:
+                    s = clean_machine_serial(m.group(1))
+                    if s:
+                        return s
+        return None
 
     def rawpath(self, *p):
         return os.path.join(self.raw, *p)
@@ -565,24 +662,139 @@ class Data(object):
             self._sensors = d
         return self._sensors
 
-    # ---------- 整机 ----------
+    def bmc_ip(self):
+        txt = read_text(self.rawpath("deep", "ipmi-lan.txt"))
+        if not txt:
+            return None
+        m = re.search(r"^\s*IP Address\s*:\s*([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)", txt, re.M)
+        if m and m.group(1) not in ("0.0.0.0", "255.255.255.255"):
+            return m.group(1)
+        return None
+
+    def _pci_vv_blocks(self):
+        if getattr(self, "_vv_cache", None) is not None:
+            return self._vv_cache
+        blocks = {}
+        cur_bdf, buf = None, []
+        for line in read_text(self.rawpath("lspci-vv.txt")).splitlines():
+            m = re.match(r"^(?:[0-9a-f]{4}:)?([0-9a-f]{2}:[0-9a-f]{2}\.[0-7])\s", line, re.I)
+            if m and not line.startswith(("\t", " ")):
+                if cur_bdf:
+                    blocks[cur_bdf] = "\n".join(buf)
+                cur_bdf = m.group(1).lower()
+                buf = [line]
+            elif cur_bdf is not None:
+                buf.append(line)
+        if cur_bdf:
+            blocks[cur_bdf] = "\n".join(buf)
+        self._vv_cache = blocks
+        return blocks
+
+    def pci_vpd_serial(self, bdf):
+        if not bdf:
+            return None
+        key = re.sub(r"^[0-9a-f]{4}:", "", str(bdf).lower())
+        blk = self._pci_vv_blocks().get(key) or ""
+        m = re.search(r"\[SN\]\s*Serial number:\s*(.+)", blk, re.I)
+        return clean(m.group(1)) if m else None
+
+    def pci_link_text(self, bdf):
+        if not bdf:
+            return None
+        key = re.sub(r"^[0-9a-f]{4}:", "", str(bdf).lower())
+        blk = self._pci_vv_blocks().get(key) or ""
+        if not blk:
+            return None
+        cap_m = re.search(r"LnkCap:[^\n]*Speed\s+([0-9.]+GT/s)[^\n]*Width\s+(x\d+)", blk)
+        sta_m = re.search(r"LnkSta:[^\n]*Speed\s+([0-9.]+GT/s)[^\n]*Width\s+(x\d+)", blk)
+        if sta_m and cap_m:
+            return "%s %s (额定 %s %s)" % (sta_m.group(1), sta_m.group(2), cap_m.group(1), cap_m.group(2))
+        if sta_m:
+            return "%s %s" % (sta_m.group(1), sta_m.group(2))
+        if cap_m:
+            return "额定 %s %s" % (cap_m.group(1), cap_m.group(2))
+        return None
+
+    def nvme_fw_map(self):
+        out = {}
+        j = read_json(self.rawpath("nvme-list.json"), {})
+        for dev in (j.get("Devices") or []):
+            dp = dev.get("DevicePath") or ""
+            fw = clean(dev.get("Firmware"))
+            if dp and fw:
+                out[os.path.basename(dp)] = fw
+        ddir = self.rawpath("deep")
+        if os.path.isdir(ddir):
+            for fn in os.listdir(ddir):
+                m = re.match(r"^nvme-id-ctrl-(.+)\.txt$", fn)
+                if not m:
+                    continue
+                txt = read_text(os.path.join(ddir, fn))
+                mf = re.search(r"^\s*fr\s*:\s*(.+)$", txt, re.M | re.I)
+                if mf and clean(mf.group(1)):
+                    out.setdefault(m.group(1), clean(mf.group(1)))
+        return out
+
+    def nic_mac_map(self):
+        out, cur = {}, None
+        for line in read_text(self.rawpath("nic-summary.txt")).splitlines():
+            m = re.match(r"^=====\s*(\S+)\s*=====", line)
+            if m:
+                cur = m.group(1)
+                continue
+            if cur:
+                mm = re.search(r"^\s*(?:MAC|Address)\s*:\s*([0-9a-f]{2}(?::[0-9a-f]{2}){5})", line, re.I)
+                if mm:
+                    out[cur] = mm.group(1).lower()
+        cur = None
+        for line in read_text(self.rawpath("deep", "ip-link-detail.txt")).splitlines():
+            m = re.match(r"^\d+:\s*([^:@]+)", line)
+            if m:
+                cur = m.group(1).strip()
+                continue
+            if cur and cur not in out:
+                mm = re.search(r"link/ether\s+([0-9a-f]{2}(?::[0-9a-f]{2}){5})", line, re.I)
+                if mm:
+                    out[cur] = mm.group(1).lower()
+        return out
+
     def system(self):
         sysinfo = dmi_first(self.dmi, "System Information")
         board = dmi_first(self.dmi, "Base Board Information")
         bios = dmi_first(self.dmi, "BIOS Information")
         chassis = dmi_first(self.dmi, "Chassis Information")
-        return OrderedDict([
+        fru_sn = self.fru_system_serial()
+        raw_sys_sn = clean_machine_serial(sysinfo.get("Serial Number"))
+        raw_brd_sn = clean_machine_serial(board.get("Serial Number"))
+        raw_chs_sn = clean_machine_serial(chassis.get("Serial Number"))
+        serial = (
+            raw_sys_sn
+            or clean_machine_serial(self.meta.get("serial"))
+            or raw_brd_sn
+            or fru_sn
+            or clean_machine_serial(self.meta.get("serial"))
+            or ("BIOS 未填写" if (sysinfo and not raw_sys_sn) else None)
+        )
+        out = OrderedDict([
             ("整机厂商", clean(sysinfo.get("Manufacturer"))),
             ("整机型号", clean(sysinfo.get("Product Name"))),
-            ("整机序列号", clean_machine_serial(sysinfo.get("Serial Number")) or self.meta.get("serial")),
+            ("整机序列号", serial),
             ("主板厂商", clean(board.get("Manufacturer"))),
             ("主板型号", clean(board.get("Product Name"))),
-            ("主板序列号", clean_machine_serial(board.get("Serial Number"))),
-            ("机箱类型", clean(chassis.get("Type"))),
-            ("BIOS 厂商", clean(bios.get("Vendor"))),
-            ("BIOS 版本", clean(bios.get("Version"))),
-            ("BIOS 日期", clean(bios.get("Release Date"))),
+            ("主板序列号", raw_brd_sn or ("BIOS 未填写" if board else None)),
         ])
+        if raw_chs_sn:
+            out["机箱序列号"] = raw_chs_sn
+        if fru_sn and fru_sn != serial:
+            out["FRU 序列号"] = fru_sn
+        bmc_addr = self.bmc_ip()
+        if bmc_addr:
+            out["BMC IP"] = bmc_addr
+        out["机箱类型"] = clean(chassis.get("Type"))
+        out["BIOS 厂商"] = clean(bios.get("Vendor"))
+        out["BIOS 版本"] = clean(bios.get("Version"))
+        out["BIOS 日期"] = clean(bios.get("Release Date"))
+        return out
 
     # ---------- CPU ----------
     def cpus(self):
@@ -602,6 +814,30 @@ class Data(object):
                 ("当前频率", clean(p.get("Current Speed"))),
                 ("状态", dmi_status_cn(status)),
             ]))
+        if not out:
+            cs = self.cpu_summary()
+            model = clean(cs.get("Model name"))
+            if model:
+                try:
+                    n_sock = max(1, int(cs.get("Socket(s)") or 1))
+                except (TypeError, ValueError):
+                    n_sock = 1
+                cps = clean(cs.get("Core(s) per socket"))
+                tps = clean(cs.get("Thread(s) per core"))
+                threads = None
+                if cps and tps and cps.isdigit() and tps.isdigit():
+                    threads = str(int(cps) * int(tps))
+                for idx in range(n_sock):
+                    out.append(OrderedDict([
+                        ("插槽", "CPU%d" % idx),
+                        ("型号", model),
+                        ("厂商", clean(cs.get("Vendor ID"))),
+                        ("物理核心", cps),
+                        ("线程数", threads),
+                        ("最大频率", clean(cs.get("CPU max MHz"))),
+                        ("当前频率", clean(cs.get("CPU MHz"))),
+                        ("状态", "已启用"),
+                    ]))
         return out
 
     def cpu_summary(self):
@@ -610,7 +846,26 @@ class Data(object):
         for item in (lscpu.get("lscpu") or []):
             f = item.get("field", "").rstrip(":")
             d[f] = item.get("data")
+        if not d:
+            for line in read_text(self.rawpath("lscpu.txt")).splitlines():
+                if ":" in line:
+                    k, _, v = line.partition(":")
+                    d.setdefault(k.strip(), v.strip())
         return d
+
+    def cpu_power_limit_text(self, lang="zh"):
+        limits = self.inventory.get("cpu_power_limits") or []
+        if not limits:
+            return None
+        watts = [x.get("watts") for x in limits if isinstance(x, dict) and x.get("watts")]
+        if not watts:
+            return None
+        tdp_known = any(isinstance(x, dict) and x.get("tdp_w") for x in limits)
+        uniq = sorted({int(round(float(w))) for w in watts})
+        val = " / ".join("%d W" % w for w in uniq)
+        if tdp_known:
+            return ("%s (per socket TDP)" if lang == "en" else "%s（每路功耗上限 / TDP）") % val
+        return ("%s (configured PL1)" if lang == "en" else "%s（当前配置功耗上限 PL1）") % val
 
     # ---------- 内存 ----------
     def dimms(self):
@@ -671,6 +926,15 @@ class Data(object):
                 return "正常" if float(val) > 1 else "未接入"
             except ValueError:
                 return "未接入"      # na / no reading = 这个模块没在工作
+        pat_out = re.compile(r"^(psu|ps)_?%s[\s_-]*(pout|out)" % re.escape(str(idx)))
+        for name, val in self.ipmi_sensors().items():
+            if not pat_out.match(name):
+                continue
+            try:
+                if float(val) > 1:
+                    return "正常"
+            except ValueError:
+                pass
         return None
 
     def psu_ac_state_sdr(self, idx):
@@ -769,34 +1033,82 @@ class Data(object):
             return False
         return not any(clean(p.get(k)) for k in present)
 
+    def _psu_fru_by_slot(self):
+        by_num = {}
+        for item in (self.inventory.get("psu") or []):
+            if not isinstance(item, dict):
+                continue
+            slot = str(item.get("slot") or item.get("fru") or "")
+            m = re.search(r"\d+", slot)
+            if m:
+                by_num.setdefault(m.group(0), dict(item))
+        # Direct PSU*_FRU fallback from raw/ipmi-fru.txt
+        fru_txt = read_text(self.rawpath("ipmi-fru.txt"))
+        if fru_txt:
+            for blk in re.split(r"(?im)^\s*FRU Device Description\s*:\s*", fru_txt)[1:]:
+                head = blk.splitlines()[0] if blk.splitlines() else ""
+                if not re.search(r"(?:psu|ps|power)", head, re.I):
+                    continue
+                m = re.search(r"\d+", head)
+                if not m:
+                    continue
+                num = m.group(0)
+                rec = by_num.setdefault(num, {"slot": "PS%s" % num})
+                for fk, rk in (("Product Manufacturer", "manufacturer"),
+                               ("Board Mfg", "manufacturer"),
+                               ("Product Name", "model"),
+                               ("Product Part Number", "part"),
+                               ("Product Serial", "serial")):
+                    if not clean(rec.get(rk)):
+                        mf = re.search(r"^\s*%s\s*:\s*(.+)$" % re.escape(fk), blk, re.M)
+                        if mf and clean(mf.group(1)):
+                            rec[rk] = clean(mf.group(1))
+        return by_num
+
     def psus(self):
         out = []
+        fru_by_num = self._psu_fru_by_slot()
+        seen_nums = set()
         for i, b in enumerate(dmi_blocks(self.dmi, "System Power Supply"), 1):
             p = b["props"]
             loc = clean(p.get("Location")) or clean(p.get("Name")) or ("PSU%d" % i)
             m = re.search(r"\d+", loc)
-            # 幽灵槽位不列 —— 但 BMC 读到这一路进电时它就不是幽灵（见 ID_KEYS 上面）
+            idx_key = m.group(0) if m else str(i)
+            seen_nums.add(idx_key)
+            fru = fru_by_num.get(idx_key) or {}
+            # 幽灵槽位不列 —— 但 BMC 读到这一路进电或 FRU 有身份时它就不是幽灵
+            has_fru_id = any(clean(fru.get(k)) for k in ("manufacturer", "model", "part", "serial"))
             if (self._psu_is_phantom(p)
-                    and self.psu_ac_state_any(m.group(0) if m else i) != "正常"):
+                    and not has_fru_id
+                    and self.psu_ac_state_any(idx_key) != "正常"):
                 continue
             out.append(OrderedDict([
                 ("位置", loc),
-                ("厂商", clean(p.get("Manufacturer"))),
-                ("型号", clean(p.get("Model Part Number"))),
-                ("序列号", clean(p.get("Serial Number"))),
+                ("厂商", clean(p.get("Manufacturer")) or clean(fru.get("manufacturer"))),
+                ("型号", clean(p.get("Model Part Number")) or clean(p.get("Name"))
+                 or clean(fru.get("part")) or clean(fru.get("model"))),
+                ("序列号", clean(p.get("Serial Number")) or clean(fru.get("serial"))),
                 ("额定功率", self.psu_capacity(p.get("Max Power Capacity"))),
-                ("交流输入", self.psu_ac_state_any(m.group(0) if m else i)),
+                ("交流输入", self.psu_ac_state_any(idx_key)),
                 ("状态", dmi_status_cn(p.get("Status"))),
             ]))
+        if not out and fru_by_num:
+            for idx_key, fru in sorted(fru_by_num.items()):
+                out.append(OrderedDict([
+                    ("位置", clean(fru.get("slot")) or ("PSU%s" % idx_key)),
+                    ("厂商", clean(fru.get("manufacturer"))),
+                    ("型号", clean(fru.get("part")) or clean(fru.get("model"))),
+                    ("序列号", clean(fru.get("serial"))),
+                    ("额定功率", None),
+                    ("交流输入", self.psu_ac_state_any(idx_key)),
+                    ("状态", None),
+                ]))
         return out
 
     # ---------- 硬盘 ----------
     def raid_pd_keys(self):
-        """阵列卡后端物理盘的 SMART key -> [(逻辑盘名, 设备号), ...]
-
-        阵列卡跑 RAID 模式时物理盘没有 /dev 节点，它们的 SMART 是通过阵列卡
-        透传读的（`smartctl -d megaraid,N`），落盘文件名形如 sda-pd8.norm.json。
-        """
+        # 阵列卡后端物理盘的 SMART key -> [(逻辑盘或控制器名, 设备号, 完整前缀), ...]
+        # 兼容 MegaRAID (*-pdN.norm.json) 以及 HBA/其它阵列卡 (*-cciss-N / *-areca-N / *-3ware-N)。
         d = self.rawpath("smart-pre")
         out = []
         if not os.path.isdir(d):
@@ -805,6 +1117,10 @@ class Data(object):
             m = re.match(r"^(.+)-pd(\d+)\.norm\.json$", f)
             if m:
                 out.append((m.group(1), m.group(2)))
+                continue
+            m2 = re.match(r"^(.+-(?:cciss|areca|3ware))-(\d+)\.norm\.json$", f)
+            if m2:
+                out.append((m2.group(1), m2.group(2)))
         return out
 
     def disk_stress_ran(self):
@@ -854,6 +1170,7 @@ class Data(object):
         # AVAGO MR9361-16i，序列号是阵列卡自己编的），和后端物理盘本来就是
         # 两个不同的东西，两行都该在。所以判据只能是序列号，不能是"有没有阵列卡"。
         os_serial_row = {}
+        nvme_fws = self.nvme_fw_map()
         # 后面挂着阵列卡物理盘的那些块设备名（smart 文件名形如 sda-pd0.norm.json）
         vd_names = set(vd for vd, _n in self.raid_pd_keys())
         for d in lsblk.get("blockdevices", []):
@@ -894,11 +1211,17 @@ class Data(object):
                         (("%s°C" % sm.get("temperature_c"))
                          if sm.get("temperature_c") is not None else None))
 
+            fw_3level = (
+                clean(sm.get("firmware"))
+                or clean(d.get("rev"))
+                or nvme_fws.get(str(name or ""))
+                or nvme_fws.get(re.sub(r"n\d+$", "", str(name or "")))
+            )
             out.append(OrderedDict([
                 ("设备", path),
                 ("型号", clean(sm.get("model")) or clean(d.get("model"))),
                 ("序列号", clean(sm.get("serial")) or clean(d.get("serial"))),
-                ("固件", clean(sm.get("firmware"))),
+                ("固件", fw_3level),
                 ("容量", human_bytes(d.get("size") or sm.get("capacity_bytes"))),
                 ("接口", ("阵列卡" if is_vd else (d.get("tran") or "—"))),
                 ("介质", media),
@@ -917,9 +1240,14 @@ class Data(object):
 
         # 阵列卡后端的物理盘。它们没有自己的 /dev 节点，所以上面按 lsblk 那一圈
         # 扫不到 —— 但客户买的正是这些盘，报告里必须有。
+        pd_files = set()
         for vd, n in self.raid_pd_keys():
-            sm = read_json(self.rawpath("smart-pre", "%s-pd%s.norm.json" % (vd, n)), {})
-            smp = read_json(self.rawpath("smart-post", "%s-pd%s.norm.json" % (vd, n)), {})
+            fname = "%s-pd%s.norm.json" % (vd, n)
+            if not os.path.exists(self.rawpath("smart-pre", fname)):
+                fname = "%s-%s.norm.json" % (vd, n)
+            pd_files.add(fname)
+            sm = read_json(self.rawpath("smart-pre", fname), {})
+            smp = read_json(self.rawpath("smart-post", fname), {})
             if not sm:
                 continue
             # 直通/JBOD：这块盘上面已经作为 /dev/sdX 列过了，不能再列一行。
@@ -946,6 +1274,36 @@ class Data(object):
             ]))
             if show_stress_col:
                 out[-1]["本次压测"] = "—"
+
+        # 当缺少块设备快照时，从已采集的 SMART 摘要兜底还原硬盘列表，确保零信息丢失。
+        if not out:
+            spdir = self.rawpath("smart-pre")
+            if os.path.isdir(spdir):
+                for fn in sorted(os.listdir(spdir)):
+                    if not fn.endswith(".norm.json") or fn in pd_files:
+                        continue
+                    dev_name = fn[:-len(".norm.json")]
+                    sm = read_json(os.path.join(spdir, fn), {})
+                    smp = read_json(self.rawpath("smart-post", fn), {})
+                    if not sm:
+                        continue
+                    rota = sm.get("rotation_rate")
+                    out.append(OrderedDict([
+                        ("设备", "/dev/%s" % dev_name),
+                        ("型号", clean(sm.get("model"))),
+                        ("序列号", clean(sm.get("serial"))),
+                        ("固件", clean(sm.get("firmware"))),
+                        ("容量", human_bytes(sm.get("capacity_bytes"))),
+                        ("接口", "—"),
+                        ("介质", "固态盘" if rota in (0, None) else "机械盘"),
+                        ("当前温度", ("%s°C" % smp.get("temperature_c"))
+                            if smp.get("temperature_c") is not None else
+                            (("%s°C" % sm.get("temperature_c")) if sm.get("temperature_c") is not None else None)),
+                        ("SMART健康", "正常" if sm.get("smart_passed") is True
+                            else ("异常" if sm.get("smart_passed") is False else None)),
+                    ]))
+                    if show_stress_col:
+                        out[-1]["本次压测"] = "是" if ("/dev/" + dev_name) in tested else "否"
         return out
 
     # ---------- 网卡 ----------
@@ -982,6 +1340,7 @@ class Data(object):
         if not os.path.isdir(nicdir):
             return out
         virt = self.virtual_nics()
+        macs = self.nic_mac_map()
         # 一个口有 -driver / -ethtool / -test / -ping / -dhcp 好几个文件，去重取口名
         names = sorted({f.rsplit("-", 1)[0] for f in os.listdir(nicdir)})
         for n in names:
@@ -1012,9 +1371,10 @@ class Data(object):
                 conn = self.NIC_RESULT_TEXT.get(res, res)
                 if ping:
                     conn = "%s（%s）" % (conn, ping)
-            out.append(OrderedDict([
+            row = OrderedDict([
                 ("接口名", n),
                 ("型号", grab(drv, "model")),
+                ("MAC 地址", macs.get(n)),
                 ("驱动", grab(drv, "driver")),
                 ("固件版本", nic_firmware_display(grab(drv, "firmware-version"))),
                 ("总线地址", grab(drv, "bus-info")),
@@ -1025,7 +1385,11 @@ class Data(object):
                 ("IP 地址", grab(tst, "IPv4")),
                 ("默认网关", grab(tst, "Gateway")),
                 ("连通性测试", conn),
-            ]))
+            ])
+            out.append(row)
+        if out and all(not r.get("MAC 地址") for r in out):
+            for r in out:
+                r.pop("MAC 地址", None)
         return out
 
     # ---------- 阵列卡 ----------
@@ -1041,7 +1405,7 @@ class Data(object):
         for line in read_text(self.rawpath("lspci.txt")).splitlines():
             if not self.RAID_PCI_RE.search(line):
                 continue
-            m = re.match(r"^([0-9a-f]{2,4}:?[0-9a-f]{2}:[0-9a-f]{2}\.[0-9a-f])\s", line, re.I)
+            m = re.match(r"^(?:[0-9a-f]{4}:)?([0-9a-f]{2}:[0-9a-f]{2}\.[0-9a-f])\s", line, re.I)
             bdf = (m.group(1).lower() if m else "")
             name = line.split(":", 2)[-1].strip()
             # 去掉尾巴上的 [1000:005d] (rev 02)：那串 ID 对客户没意义
@@ -1245,12 +1609,13 @@ class Data(object):
             # 走 PCI 那条路。「控制器」那格留空：这时候根本没有控制器编号可言，
             # 原先往里填的字面量 "PCI" 在客户眼里就是一格看不懂的英文，
             # 下面那圈会把整列去掉。
-            for _bdf, name in pci_models:
+            for bdf, name in pci_models:
+                vpd_sn = self.pci_vpd_serial(bdf)
                 cards.append(OrderedDict([
                     ("控制器", None),
                     ("型号", name),
                     ("控制器自报", None),
-                    ("序列号", None),
+                    ("序列号", vpd_sn or "未提供"),
                     ("固件版本", None),
                     ("逻辑盘", None),
                 ]))
@@ -1270,9 +1635,33 @@ class Data(object):
         managed_bdfs = []
 
         def norm_bdf(value):
-            m = re.search(r"(?:[0-9A-Fa-f]{8}:)?([0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}\.[0-7])",
+            m = re.search(r"(?:[0-9A-Fa-f]{4,8}:)?([0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}\.[0-7])",
                           value or "")
             return m.group(1).lower() if m else None
+
+        delta_state = {}
+        for line in read_text(self.rawpath("gpu-delta.txt")).splitlines():
+            parts = line.strip().split("|")
+            if len(parts) == 3:
+                nb = norm_bdf(parts[0])
+                if nb:
+                    st, cause = parts[1], parts[2]
+                    if st == "FAIL":
+                        if "lost" in cause:
+                            delta_state[nb] = "PCIe 总线掉线"
+                        elif "gsp" in cause:
+                            delta_state[nb] = "固件启动失败"
+                        else:
+                            delta_state[nb] = "适配器初始化失败"
+                    elif st == "SKIP":
+                        delta_state[nb] = "驱动版本不匹配"
+                    elif st == "WARN":
+                        delta_state[nb] = "初始化告警"
+        mismatch_bdfs = set()
+        for line in read_text(self.rawpath("gpu-driver-mismatch-bdfs.txt")).splitlines():
+            nb = norm_bdf(line)
+            if nb:
+                mismatch_bdfs.add(nb)
 
         pci_rows = []
         for line in read_text(self.rawpath("gpu-lspci.txt")).splitlines():
@@ -1335,24 +1724,31 @@ class Data(object):
                 managed_bdfs.append(bdf)
 
         if not out:
-            for _bdf, model in pci_rows:
-                out.append(OrderedDict([
-                    ("型号", model), ("显存", None), ("序列号", None),
-                    ("BIOS版本", None), ("驱动版本", None), ("PCIe链路", None),
-                ]))
+            for bdf, model in pci_rows:
+                lnk = self.pci_link_text(bdf)
+                row = OrderedDict([
+                    ("型号", model), ("显存", "驱动未识别"), ("序列号", "驱动未识别"),
+                    ("BIOS版本", "驱动未识别"), ("驱动版本", "驱动未识别"), ("PCIe链路", lnk),
+                ])
+                if bdf:
+                    row["PCI地址"] = bdf
+                    row["驱动状态"] = delta_state.get(bdf) or ("驱动版本不匹配" if bdf in mismatch_bdfs else "驱动未识别")
+                out.append(row)
             return out
 
         missing = [(bdf, model) for bdf, model in pci_rows if bdf not in managed_bdfs]
-        if missing:
+        if missing or delta_state or mismatch_bdfs:
             for row, bdf in zip(out, managed_bdfs):
                 row["PCI地址"] = bdf
-                row["驱动状态"] = "已由驱动识别"
+                row["驱动状态"] = delta_state.get(bdf) or ("驱动版本不匹配" if bdf in mismatch_bdfs else "已由驱动识别")
             for bdf, model in missing:
+                lnk = self.pci_link_text(bdf)
                 out.append(OrderedDict([
-                    ("型号", model), ("显存", None), ("序列号", None),
-                    ("BIOS版本", None), ("驱动版本", None), ("PCIe最大代数", None),
-                    ("GSP固件", None), ("InfoROM映像", None),
-                    ("PCI地址", bdf), ("驱动状态", "PCI 可见，驱动未识别"),
+                    ("型号", model), ("显存", "驱动未识别"), ("序列号", "驱动未识别"),
+                    ("BIOS版本", "驱动未识别"), ("驱动版本", "驱动未识别"), ("PCIe最大代数", lnk),
+                    ("GSP固件", "驱动未识别"), ("InfoROM映像", "驱动未识别"),
+                    ("PCI地址", bdf),
+                    ("驱动状态", delta_state.get(bdf) or ("驱动版本不匹配" if bdf in mismatch_bdfs else "PCI 可见，驱动未识别")),
                 ]))
         return out
 
@@ -1360,7 +1756,7 @@ class Data(object):
     def sys_series_by_phase(self):
         """CPU 温度 / 频率 / 封装功耗，按采样器 phase 分开返回。
 
-        CPU / 内存并发阶段使用 phase=cpu，硬盘阶段使用 phase=disk。
+        CPU / 内存并发阶段使用 phase=cpu（或 2.0.0 的 phase=burn），硬盘阶段使用 phase=disk。
         两段时间不能拼成一条曲线，否则硬盘阶段的低负载读数会被误看成
         CPU 满载后半程降频。没有 phase 列的旧 run-dir 按 cpu 兼容。
         """
@@ -1371,8 +1767,25 @@ class Data(object):
         with open(path, newline="", encoding="utf-8", errors="replace") as f:
             for row in csv.DictReader(f):
                 phase = (row.get("phase") or "cpu").strip() or "cpu"
-                for key, bucket in (("cpu_temp_c", out[phase][0]),
-                                    ("cpu_freq_mhz", out[phase][1]),
+                if phase == "burn":
+                    phase = "cpu"
+                t_val = None
+                try:
+                    t_val = float(row["cpu_temp_c"])
+                except (ValueError, KeyError, TypeError):
+                    raw_pkgs = (row.get("cpu_pkg_temps") or "").strip()
+                    if raw_pkgs:
+                        vals = []
+                        for part in raw_pkgs.split(";"):
+                            try:
+                                vals.append(float(part))
+                            except (ValueError, TypeError):
+                                pass
+                        if vals:
+                            t_val = max(vals)
+                if t_val is not None:
+                    out[phase][0].append(t_val)
+                for key, bucket in (("cpu_freq_mhz", out[phase][1]),
                                     ("cpu_power_w", out[phase][2])):
                     try:
                         bucket.append(float(row[key]))
@@ -1406,7 +1819,7 @@ class Data(object):
         with open(path, newline="", encoding="utf-8", errors="replace") as f:
             for row in csv.DictReader(f):
                 phase = (row.get("phase") or "cpu").strip() or "cpu"
-                if phase != "cpu":
+                if phase not in ("cpu", "burn"):
                     continue
                 raw = (row.get("cpu_pkg_temps") or "").strip()
                 if not raw:
@@ -1632,138 +2045,34 @@ class Data(object):
 
 # ============================================================ HTML 渲染
 
-CSS = """
-:root{--fg:#1a1d21;--muted:#6b7280;--line:#e2e5ea;--bg:#fff;--panel:#f7f8fa;
---pass:#1a7f37;--fail:#c1121f;--warn:#b45309;--skip:#6b7280;--accent:#2f6fd0}
-*{box-sizing:border-box}
-body{margin:0;padding:0 0 60px;background:var(--bg);color:var(--fg);
-font-family:"Microsoft YaHei","PingFang SC","Hiragino Sans GB",-apple-system,"Segoe UI",sans-serif;
-font-size:14px;line-height:1.6}
-.wrap{max-width:1080px;margin:0 auto;padding:0 20px}
-header{border-bottom:3px solid var(--accent);padding:26px 0 18px;margin-bottom:8px}
-.company{font-size:20px;font-weight:700;letter-spacing:.5px}
-.logo{max-height:52px;margin-bottom:10px}
-h1{font-size:26px;margin:6px 0 2px}
-h2{font-size:19px;margin:34px 0 12px;padding-left:11px;border-left:5px solid var(--accent)}
-h3{font-size:15px;margin:20px 0 8px;color:#333}
-.sub{color:var(--muted);font-size:13px}
-.kv{display:grid;grid-template-columns:repeat(auto-fill,minmax(310px,1fr));gap:2px 26px;margin:10px 0}
-.kv div{display:flex;gap:8px;padding:5px 0;border-bottom:1px dotted var(--line)}
-.kv b{min-width:104px;color:var(--muted);font-weight:400}
-table{border-collapse:collapse;width:100%;margin:10px 0;font-size:13px}
-th,td{border:1px solid var(--line);padding:7px 10px;text-align:left;vertical-align:top}
-th{background:var(--panel);font-weight:600;white-space:nowrap}
-td.num{text-align:right;font-variant-numeric:tabular-nums}
-.tablewrap{overflow-x:auto}
-.verdict{display:inline-block;padding:12px 34px;border-radius:8px;font-size:34px;
-font-weight:800;letter-spacing:4px;color:#fff}
-.v-PASS{background:var(--pass)}.v-FAIL{background:var(--fail)}
-/* 「仅导出硬件信息」那一档的结论块：灰色，绝不能是绿色 —— 绿在这份报告里
-   就是"合格"的意思，而那一轮一个部件都没有做过测试。字号也小一截：
-   它不是结论，是一句说明。
-   （注意：这段注释会随 CSS 一起进 HTML，所以措辞受两条守卫管 ——
-     不许带源码里那种星号重点记号，也不许带 test-internal-report.sh
-     盯着的那几个否定式说法。） */
-.v-INFO{background:var(--skip);font-size:19px;letter-spacing:2px;padding:10px 22px}
-.badge{display:inline-block;min-width:52px;text-align:center;padding:2px 10px;
-border-radius:4px;color:#fff;font-weight:700;font-size:12px;letter-spacing:1px}
-.b-PASS{background:var(--pass)}.b-FAIL{background:var(--fail)}
-.b-WARN{background:var(--warn)}.b-SKIP{background:var(--skip)}
-.result-row{display:flex;gap:14px;align-items:flex-start;padding:11px 13px;
-border:1px solid var(--line);border-left-width:5px;border-radius:5px;margin-bottom:8px;background:var(--panel)}
-.r-PASS{border-left-color:var(--pass)}.r-FAIL{border-left-color:var(--fail)}
-.r-WARN{border-left-color:var(--warn)}.r-SKIP{border-left-color:var(--skip)}
-.result-row .rn{font-weight:700;min-width:150px}
-.result-row .rd{flex:1;color:#333}
-.muted{color:var(--muted)}
-.chart{width:100%;height:auto;background:#fff;border:1px solid var(--line);border-radius:5px;margin:10px 0}
-.grid{stroke:#eef0f3;stroke-width:1}
-.axis{font-size:11px;fill:#8a9099;font-family:sans-serif}
-.legend{font-size:11px;fill:#333;font-family:sans-serif}
-details{margin:8px 0;border:1px solid var(--line);border-radius:5px;background:var(--panel)}
-summary{cursor:pointer;padding:8px 12px;font-weight:600;user-select:none;font-size:13px}
-details>div{padding:0 12px 12px}
-pre{background:#1e2227;color:#d6dae0;padding:12px;border-radius:5px;overflow-x:auto;
-font-size:11.5px;line-height:1.45;max-height:460px;font-family:Consolas,Monaco,monospace}
-.notice{padding:11px 14px;border-radius:5px;margin:12px 0;border:1px solid}
-.notice-warn{background:#fff8e6;border-color:#f0c96b;color:#7a5200}
-.notice-info{background:#eef4fd;border-color:#b9d0f0;color:#1f4d8f}
-footer{margin-top:44px;padding-top:14px;border-top:1px solid var(--line);
-color:var(--muted);font-size:12px}
-/* ================= 打印 / 转 PDF =================
-   注意：CSS 注释是会跟着 <style> 一起进 HTML 的，所以这里不能用
-   「星号星号」那种强调写法 —— test-report-render 有一条守卫在查
-   「客户报告里不许出现字面的星号」，写进来就会跑红（写这段时刚踩过）。
-
-   PDF 是「拿这份 HTML 渲染出来的」，不是另画一份 —— 所以改了报告内容，
-   PDF 自动跟着变，不存在"改了个东西 PDF 那边没覆盖到"。
-   下面这些只在出 PDF 时生效，屏幕上看 HTML 完全不受影响。
-
-   1.8.0 之前少了这几条，一份真实报告转出来是 179 页，
-   而其中只有 8 页是报告本身，剩下 171 页全是原始日志 —— 而且有三处是坏的。
-   这三处都是"HTML 上一切正常、只有转成 PDF 才露出来"的，
-   断言抓不到，只能把 PDF 渲成图去看（见 architecture.md §11-33）。 */
-@page{size:A4;margin:14mm 12mm}
-@media print{
-  body{font-size:11pt}
-  thead{display:table-header-group}
-  tr,.chart,.result-row,details{break-inside:avoid;page-break-inside:avoid}
-  h2,h3{break-after:avoid;page-break-after:avoid}
-
-  /* (1) 判定行不能用 flex。
-        PDF 渲染器对 flex 只支持一半，详情一长就换行错位 ——
-        实测那台坏卡的报告里，FAIL 徽章、"内核日志复查"、和详情三样
-        叠印在同一个位置，糊成一团完全没法读。
-        退回块级布局：徽章和名称一行，详情另起一行。 */
-  .result-row{display:block}
-  .result-row .rn{display:inline-block;min-width:0;margin-right:8px}
-  .result-row .rd{display:block;margin-top:5px}
-  .badge{margin-right:8px}
-  .kv div{display:block}
-  .kv b{display:inline-block}
-
-  /* (2) 折叠块在 PDF 里保持折叠。
-        HTML 里这 20 块原始日志默认是收起来的（点开才看），
-        而 PDF 渲染器不管 open 属性、一律全展开 —— 于是 171 页日志。
-        光 GPU 压测日志就 40 页进度百分比，内核日志 38 页同一句话。
-        PDF 应该长得像你打开 HTML 时看到的样子，所以这里让它保持收起，
-        并在标题后注明去哪看全文（.html 就在同一个目录里，什么都没丢）。 */
-  details:not([open]) > *:not(summary){display:none !important}
-  details:not([open]) > summary::after{
-    content:"　（完整原文见同目录的 .html）";font-weight:400;
-    color:var(--muted);font-size:12px}
-
-  /* (3) 长行必须换行。
-        pre 用的是 overflow-x:auto —— 浏览器里给你一根横向滚动条，
-        而纸上没有滚动条：超出的部分直接冲出代码块背景、
-        跑到页面外面去，右边一大截被切掉，看着像叠在一起。 */
-  pre{white-space:pre-wrap;word-break:break-all;overflow:visible;max-height:none}
-  .tablewrap{overflow:visible}
-  table{table-layout:fixed;font-size:8pt}
-  th,td{padding:4px;white-space:normal;overflow-wrap:break-word;word-break:break-all}
-}
-"""
+CSS = R1_CSS
 
 
-def table(rows, empty_note="未安装"):
+def table(rows, empty_note="未安装", lang="zh"):
     """rows: [OrderedDict, ...] -> HTML 表格。空则给一句说明。"""
     if not rows:
+        if lang == "en" and empty_note == "未安装":
+            empty_note = "Not installed"
         return '<p class="muted">%s</p>' % E(empty_note)
     cols = list(rows[0].keys())
     out = ['<div class="tablewrap"><table><thead><tr>']
-    out += ["<th>%s</th>" % E(c) for c in cols]
+    out += ["<th>%s</th>" % E(translate_key(c, lang)) for c in cols]
     out.append("</tr></thead><tbody>")
     for r in rows:
         out.append("<tr>")
         for c in cols:
-            out.append("<td>%s</td>" % E(r.get(c)))
+            out.append("<td>%s</td>" % E(translate_val(r.get(c), lang)))
         out.append("</tr>")
     out.append("</tbody></table></div>")
     return "".join(out)
 
 
-def kv_block(d):
-    items = ['<div><b>%s</b><span>%s</span></div>' % (E(k), E(v)) for k, v in d.items()]
+def kv_block(d, lang="zh"):
+    items = [
+        '<div><b>%s</b><span>%s</span></div>'
+        % (E(translate_key(k, lang)), E(translate_val(v, lang)))
+        for k, v in d.items()
+    ]
     return '<div class="kv">%s</div>' % "".join(items)
 
 
@@ -1796,7 +2105,71 @@ def raw_file_block(data, title, relpath, limit=200000):
     return collapsible(title, txt)
 
 
-def build_html(data):
+def build_customer_report(data, overall, no_results, scope_missing, target_burn_skipped, shown):
+    """Build sanitized customer_report.json payload matching Portal customer.go."""
+    meta = data.meta
+    scope = scope_of(meta)
+    edition = str(meta.get("klburn_edition") or "full").lower()
+    if edition not in ("full", "mem"):
+        edition = "full"
+
+    if overall == "FAIL" and not no_results:
+        verdict = "FAIL"
+    elif no_results:
+        verdict = "INVALID"
+    elif scope == "info" or target_burn_skipped:
+        verdict = "INFO"
+    else:
+        verdict = "PASS"
+
+    devices = []
+    sysinfo = data.system()
+    sys_model = sysinfo.get("整机型号") or sysinfo.get("主板型号")
+    if sys_model:
+        devices.append({"kind": "system", "model": sys_model, "count": 1})
+
+    for cpu in data.cpus():
+        if cpu.get("型号"):
+            devices.append({"kind": "cpu", "model": cpu["型号"], "count": 1})
+
+    for dm in data.dimms():
+        model = dm.get("颗粒/型号") or dm.get("类型") or "Memory"
+        cap = parse_size_bytes(dm.get("容量"))
+        devices.append({"kind": "memory", "model": model, "count": 1, "capacity_bytes": cap})
+
+    for dk in data.disks(show_stress_col=False):
+        model = dk.get("型号") or dk.get("介质") or "Disk"
+        cap = parse_size_bytes(dk.get("容量"))
+        devices.append({"kind": "disk", "model": model, "count": 1, "capacity_bytes": cap})
+
+    for rc in data.raid():
+        if rc.get("型号"):
+            devices.append({"kind": "raid", "model": rc["型号"], "count": 1})
+
+    for nc in data.nics():
+        if nc.get("连通性测试") and "虚拟网口" in str(nc.get("连通性测试")):
+            continue
+        model = nc.get("型号") or nc.get("接口名")
+        if model:
+            devices.append({"kind": "network", "model": model, "count": 1})
+
+    for gp in data.gpus():
+        if gp.get("型号"):
+            cap = parse_size_bytes(gp.get("显存"))
+            devices.append({"kind": "gpu", "model": gp["型号"], "count": 1, "capacity_bytes": cap})
+
+    for ps in data.psus():
+        model = ps.get("型号") or ps.get("厂商") or ps.get("位置")
+        if model:
+            devices.append({"kind": "psu", "model": model, "count": 1})
+
+    checks = [{"id": r.get("id"), "status": r.get("status")} for r in shown]
+    return build_customer_payload(edition, scope, verdict, devices, checks)
+
+
+def build_html(data, lang="zh", return_customer=False):
+    lang = normalize_lang(lang)
+    en = (lang == "en")
     meta = data.meta
     results = data.results
 
@@ -1978,6 +2351,23 @@ def build_html(data):
     other_rows = [r for r in shown
                   if r.get("id") not in CONFORM_IDS
                   and not str(r.get("id", "")).startswith("bench_")]
+    # Firmware BERT: render cleanly as WARN if raw/bert-*.txt has records and no explicit row exists
+    has_bert_row = any("bert" in str(r.get("id") or "").lower() for r in results)
+    if not has_bert_row:
+        bert_boot = read_text(data.rawpath("bert-boot.txt")).strip()
+        bert_delta = read_text(data.rawpath("bert-delta.txt")).strip()
+        if bert_boot or bert_delta:
+            bert_row = {
+                "id": "verify_bert",
+                "name": "Firmware Historical Error Record (BERT)" if en else "固件历史错误记录（BERT）",
+                "status": "WARN",
+                "detail": (
+                    "Platform firmware recorded historical boot error data (BERT); review before shipment."
+                    if en else "主板固件记录了历史引导错误（BERT），不影响本次压测通过，建议出货前确认。"
+                ),
+            }
+            shown.append(bert_row)
+            other_rows.append(bert_row)
 
     # 计数按**客户实际看得到的那些**算，否则抬头写着"跳过 4 项"、
     # 下面只列得出 2 条，客户第一眼就会问剩下两条哪儿去了。
@@ -1997,7 +2387,7 @@ def build_html(data):
     H = []
     A = H.append
 
-    # ---------------- 抬头 ----------------
+    # ---------------- 抬头 (TRUE R1 Obsidian Slate Hero + Integrated Verdict & QR) ----------------
     logo_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logo.png")
     logo_html = ""
     if os.path.exists(logo_path):
@@ -2008,152 +2398,357 @@ def build_html(data):
         except OSError:
             pass
 
-    A('<div class="wrap"><header>')
-    A(logo_html)
-    A('<div class="company">%s</div>' % E(meta.get("company_name")))
-    # 抬头和标题都取自 meta.json（构建时钉进盘里的），不写死在代码里 ——
-    # 换一家公司出盘时只改 build/config.sh，这里一行都不用动。
-    A("<h1>%s</h1>" % E(meta.get("report_title") or "服务器出厂老化测试报告"))
-    # 本轮范围排在**最前面**：读这份报告的人要回答的第一个问题是
-    # "这台机器到底测了什么"，而不是"它测了多久"。
-    #
-    # ⚠️ 「测试模式」（快速/标准/长测…）只在**真的压过**的那几轮里有意义。
-    #    「仅导出硬件信息」那一档压根没有时长菜单，硬印一句「测试模式 不做压测」
-    #    就是和前面那句「本轮范围 仅导出硬件信息」在说同一件事 ——
-    #    同一个信息在同一行里出现两遍（report-policy 二-10）。
-    #    档位本身照常留在 meta.json 和内部报告里。
-    head_bits = ["本轮范围 <b>%s</b>" % E(scope_cn(meta)),
-                 "整机序列号 <b>%s</b>" % E(serial),
-                 "测试时间 %s ~ %s" % (E(meta.get("start_time")), E(meta.get("end_time")))]
-    if scope_of(meta) != "info":
-        head_bits.append("测试模式 %s" % E(profile_text(meta.get("profile"))))
-    head_bits.append("实际耗时 %s" % E(fmt_dur(meta.get("elapsed_secs"))))
-    A('<div class="sub">%s</div>' % " ｜ ".join(head_bits))
-    # 客户报告只保留可追溯的发布版本；产品内部名、基础系统和构建时间留在
-    # meta.json 与内部工程报告，不进入交付正文。
-    A('<div class="sub">报告版本 <b>%s</b></div>' % E(meta.get("klburn_version")))
-    A("</header>")
+    scope_disp = EN_SCOPE.get(scope, scope) if en else scope_cn(meta)
+    prof_raw = meta.get("profile")
+    prof_disp = EN_PROFILE.get(str(prof_raw or "").upper(), prof_raw) if en else profile_text(prof_raw)
+    clock_invalid = is_clock_invalid(meta, data.manifest)
+    if clock_invalid and not meta.get("start_time"):
+        time_disp = "Clock Unsynced (Undated)" if en else "时钟未校准（无有效时间）"
+    else:
+        time_disp = "%s ~ %s" % (E(meta.get("start_time")), E(meta.get("end_time")))
 
-    # ---------------- 总结论 ----------------
-    #
-    # ⚠️⚠️ **「仅导出硬件信息」那一档不许出现 PASS 大字。**
-    #
-    # 那一轮一个压测都没跑、一个部件都没验过。打一个和全量测试**一模一样**的
-    # 绿色 PASS，读报告的人得到的信息是"这台机器合格" —— 而报告里根本没有
-    # 任何东西支持这个结论。半年后拿这份报告去争，我们说不清楚。
-    #
-    # FAIL 照打不误：info 档里 FAIL 的来源是采集/配置核对真的判出了问题
-    # （内存容量对不上、看到虚拟设备），那是实打实的、必须看见的东西。
-    #
-    # tests/mutate.sh 里有一条变异专门守着这里。
-    #
-    # 「本轮选的那个部件不在这台机器上」——选了显卡专项、机器却没有独立显卡。
-    # 判据是主流程落的那条判定（factory-test.sh 的 SCOPE_ABORT 那一段）。
+    # Pre-read summary hardware facts for Hero platform line & 4-tile Executive KPI Grid
+    scope_all = scope in ("full", "info")
+    cpus_kpi = data.cpus()
+    cs_kpi = data.cpu_summary()
+    dimms_kpi = data.dimms()
+    inst_mb_kpi, vis_mb_kpi = data.mem_capacity()
+    gpus_kpi = data.gpus() if (scope_all or scope == "gpu") else []
+    disks_kpi = data.disks() if (scope_all or scope == "disk") else []
+    psus_kpi = data.psus() if scope_all else []
+
+    # Compact CPU / RAM / GPU summary strings for Hero & KPI cards
+    def _short_cpu(model):
+        s = re.sub(r"\(R\)|\(TM\)|\bCPU\b|\bProcessor\b", "", str(model or ""), flags=re.I)
+        s = re.sub(r"@.*$", "", s).strip()
+        s = re.sub(r"\s+", " ", s)
+        return s or "—"
+
+    cpu_count = len(cpus_kpi) or (int(cs_kpi.get("Socket(s)")) if str(cs_kpi.get("Socket(s)") or "").isdigit() else 0)
+    cpu_model_short = _short_cpu(cpus_kpi[0].get("型号")) if cpus_kpi else "—"
+    if cpu_count > 0 and cpu_model_short != "—":
+        kpi_cpu_val = "%d× %s" % (cpu_count, cpu_model_short)
+    elif cpu_model_short != "—":
+        kpi_cpu_val = cpu_model_short
+    else:
+        kpi_cpu_val = "Not detected" if en else "未检测到"
+    cpu_sub_bits = []
+    if cs_kpi.get("Core(s) per socket") and cs_kpi.get("CPU(s)"):
+        try:
+            tot_c = int(cs_kpi["Core(s) per socket"]) * max(1, cpu_count)
+            cpu_sub_bits.append("%dC / %sT" % (tot_c, cs_kpi["CPU(s)"]))
+        except (TypeError, ValueError):
+            pass
+    elif cpus_kpi and cpus_kpi[0].get("物理核心"):
+        try:
+            tot_c = sum(int(c.get("物理核心") or 0) for c in cpus_kpi)
+            tot_t = sum(int(c.get("线程数") or 0) for c in cpus_kpi)
+            if tot_c:
+                cpu_sub_bits.append("%dC / %dT" % (tot_c, tot_t or tot_c))
+        except (TypeError, ValueError):
+            pass
+    if cpus_kpi and clean(cpus_kpi[0].get("当前频率")):
+        cpu_sub_bits.append(str(cpus_kpi[0].get("当前频率")))
+    elif data.cpu_power_limit_text(lang=lang):
+        cpu_sub_bits.append(data.cpu_power_limit_text(lang=lang))
+    kpi_cpu_sub = " · ".join(cpu_sub_bits) or (("Socket(s): %d" % cpu_count) if (en and cpu_count) else (("%d 路处理器" % cpu_count) if cpu_count else "—"))
+
+    mem_gb = int(round((inst_mb_kpi or vis_mb_kpi or 0) / 1024.0))
+    mem_type = clean(dimms_kpi[0].get("类型")) if dimms_kpi else None
+    mem_spd = clean(dimms_kpi[0].get("频率")) if dimms_kpi else None
+    mem_one = clean(dimms_kpi[0].get("容量")) if dimms_kpi else None
+    kpi_mem_val = ("%d GB%s" % (mem_gb, (" " + mem_type) if mem_type else "")) if mem_gb > 0 else ("—" if not dimms_kpi else ("%d DIMM(s)" % len(dimms_kpi)))
+    mem_sub_bits = []
+    if dimms_kpi and mem_one:
+        mem_sub_bits.append("%d× %s" % (len(dimms_kpi), mem_one))
+    elif dimms_kpi:
+        mem_sub_bits.append("%d DIMM" % len(dimms_kpi) if en else "%d 条内存" % len(dimms_kpi))
+    if mem_spd:
+        mem_sub_bits.append(mem_spd)
+    kpi_mem_sub = " · ".join(mem_sub_bits) or ("OS visible %d GB" % int(round((vis_mb_kpi or 0) / 1024.0)) if (en and vis_mb_kpi) else ("系统识别 %d GB" % int(round((vis_mb_kpi or 0) / 1024.0)) if vis_mb_kpi else "—"))
+
+    if scope_all or scope == "gpu":
+        if gpus_kpi:
+            g0_mod = re.sub(r"^NVIDIA\s+(?:GeForce\s+)?", "", str(gpus_kpi[0].get("型号") or "GPU")).strip()
+            kpi_gpu_val = "%d× %s" % (len(gpus_kpi), g0_mod)
+            g_vram_raw = clean(gpus_kpi[0].get("显存"))
+            g_vram = None
+            if g_vram_raw:
+                mv = re.search(r"(\d+)\s*MiB", g_vram_raw, re.I)
+                if mv:
+                    g_vram = ("%d GB VRAM" if en else "%d GB 显存") % int(round(int(mv.group(1)) / 1024.0))
+                else:
+                    g_vram = g_vram_raw
+            g_link = clean(gpus_kpi[0].get("PCIe链路"))
+            if not g_link:
+                g_gen = clean(gpus_kpi[0].get("PCIe最大代数"))
+                if g_gen:
+                    g_link = ("PCIe Gen%s" % g_gen) if g_gen.isdigit() else g_gen
+            g_drv = clean(gpus_kpi[0].get("驱动状态"))
+            g_sub_bits = [x for x in (g_vram, g_link, translate_val(g_drv, lang) if g_drv else None) if x]
+            kpi_gpu_sub = " · ".join(g_sub_bits) or ("%d GPU(s)" % len(gpus_kpi) if en else "共 %d 张加速卡" % len(gpus_kpi))
+        else:
+            kpi_gpu_val = "None" if en else "未安装"
+            kpi_gpu_sub = "No discrete GPU detected" if en else "未检测到独立加速卡"
+    else:
+        kpi_gpu_val = "Outside Scope" if en else "本轮未测"
+        kpi_gpu_sub = "Not in selected scope" if en else "不在本次测试范围内"
+
+    if scope_all or scope == "disk":
+        if disks_kpi:
+            def _kpi_disk_kind(dk):
+                iface = str(dk.get("接口") or "").strip().lower()
+                dev = str(dk.get("设备") or "").strip().lower()
+                mod = str(dk.get("型号") or "").strip().lower()
+                if "nvme" in iface or "nvme" in dev:
+                    return "NVMe"
+                if "sas" in iface or "sas" in mod:
+                    return "SAS"
+                if "sata" in iface or "ata" in iface:
+                    return "SATA"
+                if "scsi" in iface:
+                    return "SCSI"
+                if "阵列卡" in iface or "raid" in iface or "阵列卡" in dev:
+                    return "RAID" if en else "阵列盘"
+                if re.search(r"(?:^|/)sd[a-z]", dev):
+                    return "SATA"
+                return "Disk" if en else "硬盘"
+
+            kind_counts = OrderedDict()
+            for dk in disks_kpi:
+                k = _kpi_disk_kind(dk)
+                kind_counts[k] = kind_counts.get(k, 0) + 1
+            order = ("NVMe", "SAS", "SATA", "SCSI", "RAID", "阵列盘", "Disk", "硬盘")
+            ordered_kinds = [k for k in order if k in kind_counts] + [k for k in kind_counts if k not in order]
+            if len(ordered_kinds) == 1 and ordered_kinds[0] in ("Disk", "硬盘"):
+                kpi_sto_val = ("%d× Disk" if en else "%d 块硬盘") % len(disks_kpi)
+            else:
+                kpi_sto_val = " + ".join("%d× %s" % (kind_counts[k], k) for k in ordered_kinds)
+        else:
+            kpi_sto_val = "0 Disks" if en else "未安装硬盘"
+        sto_sub_bits = []
+        if disks_kpi:
+            bad_d = sum(1 for dk in disks_kpi if dk.get("SMART健康") == "异常")
+            sto_sub_bits.append(("SMART %d Fault" % bad_d if bad_d else "SMART OK") if en else ("SMART %d 块异常" % bad_d if bad_d else "SMART 正常"))
+        if psus_kpi:
+            p_cap = clean(psus_kpi[0].get("额定功率"))
+            p_txt = ("%d× PSU%s" % (len(psus_kpi), (" " + p_cap) if p_cap else "")) if en else ("%d 路电源%s" % (len(psus_kpi), (" " + p_cap) if p_cap else ""))
+            sto_sub_bits.append(p_txt)
+        kpi_sto_sub = " · ".join(sto_sub_bits) or "—"
+    else:
+        kpi_sto_val = "Outside Scope" if en else "本轮未测"
+        kpi_sto_sub = "Not in selected scope" if en else "不在本次测试范围内"
+
+    plat_bits = [b for b in (kpi_cpu_val if cpu_count else None, kpi_mem_val if mem_gb else None) if b]
+    plat_str = " · ".join(plat_bits) if plat_bits else (clean(sysinfo.get("整机型号")) or "—")
+
+    # Compute Verdict BEFORE hero so Verdict Box is integrated INSIDE #0F172A Hero Header!
     scope_missing = any(r.get("id") == "scope_target_missing" for r in results)
 
-    # ---------------- 专项选了、那个部件的压测却没跑成 ----------------
-    #
-    # ⚠️⚠️ **同一条道理再往前一步：选了硬盘专项，硬盘压测却是 SKIP 的。**
-    #
-    # 1.9.7 现场真跑出来过：DISK 那一轮的破坏性写入确认等了 120 秒无人应答，
-    # 按默认跳过，`stress_disk` 落了一条 SKIP —— 而报告抬头照样是绿色大 PASS
-    # 加一行「硬盘专项测试」，下面还写着"本轮只对硬盘做了压力测试与 SMART 复查"。
-    # **这台机器的硬盘这一轮一个字节都没压过。**
-    #
-    # 和 info 档、和"部件不在这台机器上"是同一类：把"没测"包装成"通过"。
-    # FAIL 照打不误（真判出问题时那条优先），只是不许再出绿色 PASS。
     SCOPE_STRESS_ROW = {"cpu": "stress_cpu", "mem": "stress_mem",
                         "gpu": "stress_gpu", "disk": "stress_disk"}
     target_burn_skipped, target_burn_why = False, ""
     _sid = SCOPE_STRESS_ROW.get(scope)
     if _sid and not scope_missing:
         _row = next((r for r in results if r.get("id") == _sid), None)
-        # 只认"整个没跑"这一种。WARN 是跑了但有话说，那仍然是跑过了。
         if _row is None or _row.get("status") == "SKIP":
             target_burn_skipped = True
             target_burn_why = (_row or {}).get("detail") or ""
 
-    if overall == "PASS" and scope == "info":
-        A('<div style="margin:18px 0 8px"><span class="verdict v-INFO">仅硬件信息 · 未做测试</span>')
-    elif overall == "PASS" and target_burn_skipped:
-        A('<div style="margin:18px 0 8px">'
-          '<span class="verdict v-INFO">未完成 · 本轮未做该部件老化测试</span>')
-    else:
-        A('<div style="margin:18px 0 8px"><span class="verdict v-%s">%s</span>' % (overall, overall))
-    A('<span style="margin-left:18px" class="sub">通过 %d 项 ｜ 失败 %d 项 ｜ 告警 %d 项 ｜ 跳过 %d 项</span></div>'
-      % (n_pass, n_fail, n_warn, n_skip))
+    customer_payload = build_customer_report(
+        data, overall, no_results, scope_missing, target_burn_skipped, shown
+    )
 
-    # 结论块下面紧跟一句"这一轮到底覆盖了什么"。
-    # **必须紧贴结论，不能埋到下面某一节里** —— 一个孤零零的 PASS 加上一行
-    # "本轮只测了 CPU"，和一个孤零零的 PASS，是两份完全不同的报告。
-    #
-    # ⚠️ 但"本轮选的部件不在这台机器上"那种情况**不能印这句**：
-    #    它写死的是「本轮只对显卡做了压力测试与专项诊断」，而那一轮根本没做 ——
-    #    说得比做得多（report-policy 六-4）。那一支由下面那条 notice 说清楚。
-    # ⚠️ 那个部件的压测没跑成时同样不能印这句：它写死的是「本轮只对硬盘做了
-    #    压力测试与 SMART 复查」，而这一轮压根没压 —— 又是说得比做得多。
-    #    那一支由下面 target_burn_skipped 那条 notice 说清楚。
-    cover = SCOPE_COVER.get(scope_of(meta))
+    if overall == "PASS" and scope == "info":
+        v_cls = "v-INFO"
+        v_main = "INFO"
+        v_sub = "Inventory Only · Not Tested" if en else "仅硬件信息 · 未做测试"
+    elif overall == "PASS" and target_burn_skipped:
+        v_cls = "v-INFO"
+        v_main = "INCOMPLETE" if en else "未完成"
+        v_sub = "INCOMPLETE · BURN-IN NOT RUN" if en else "未完成 · 本轮未做该部件老化测试"
+    else:
+        v_cls = "v-%s" % overall
+        v_main = overall
+        if overall == "PASS":
+            v_sub = "Hardware Checks Passed" if en else "硬件检测通过"
+        elif no_results:
+            v_sub = "Run Invalid" if en else "本轮测试无效"
+        elif scope_missing:
+            v_sub = "Target Not Installed" if en else "目标部件未安装"
+        else:
+            v_sub = "Hardware Checks Failed" if en else "存在未通过项"
+
+    share = data.share_url()
+    qr_card_html = ""
+    if share:
+        try:
+            svg = qr_svg(share, px=64, border=2)
+            qtitle = "Online Report (Scan QR)" if en else "在线报告（扫码查看）"
+            qr_card_html = (
+                '<div class="r1-qr-card">'
+                '<div class="qr-box">%s</div>'
+                '<div class="r1-qr-meta">'
+                '<div class="r1-qr-title">%s</div>'
+                '<div class="r1-share-pill"><code>%s</code></div>'
+                '</div></div>' % (svg, E(qtitle), E(share))
+            )
+        except ValueError:
+            qr_card_html = ""
+
+    A('<div class="wrap"><header class="r1-header"><div class="r1-hero-row"><div class="r1-hero-main">')
+    A(logo_html)
+    A('<div class="r1-eyebrow">')
+    A('<span class="r1-scope-pill">%s</span>' % (("Scope <b>%s</b>" if en else "本轮范围 <b>%s</b>") % E(scope_disp)))
+    comp_txt = E(meta.get("company_name"))
+    ver_html = ("Report Version <b>%s</b>" if en else "报告版本 <b>%s</b>") % E(meta.get("klburn_version"))
+    A('<span class="company">%s · %s</span>' % (comp_txt, ver_html))
+    A("</div>")
+    default_title = "Server Factory Burn-in Report" if en else "服务器出厂老化测试报告"
+    A("<h1>%s</h1>" % E(default_title if (en and meta.get("report_title") in (None, "", "服务器出厂老化测试报告", "检测报告")) else (meta.get("report_title") or default_title)))
+    if en:
+        head_bits = [
+            "<span>Serial <b>%s</b></span>" % E(serial),
+            "<span>Platform <b>%s</b></span>" % E(plat_str),
+            "<span>Window <b>%s</b></span>" % time_disp,
+        ]
+        if scope != "info":
+            head_bits.append("<span>Profile <b>%s</b></span>" % E(prof_disp))
+        head_bits.append("<span>Elapsed <b>%s</b></span>" % E(fmt_dur(meta.get("elapsed_secs"))))
+    else:
+        head_bits = [
+            "<span>整机序列号：<b>%s</b></span>" % E(serial),
+            "<span>平台配置：<b>%s</b></span>" % E(plat_str),
+            "<span>测试时间：<b>%s</b></span>" % time_disp,
+        ]
+        if scope != "info":
+            head_bits.append("<span>测试模式：<b>%s</b></span>" % E(prof_disp))
+        head_bits.append("<span>实际耗时：<b>%s</b></span>" % E(fmt_dur(meta.get("elapsed_secs"))))
+    A('<div class="sub">%s</div>' % "".join(head_bits))
+    A("</div>")
+
+    A('<div class="r1-hero-cards">')
+    A('<div class="verdict %s"><div class="verdict-main">%s</div><div class="verdict-sub">%s</div></div>'
+      % (v_cls, E(v_main), E(v_sub)))
+    if qr_card_html:
+        A(qr_card_html)
+    A("</div></div>")
+
+    if clock_invalid:
+        rtc_msg = ("Motherboard clock unsynced; recorded timestamps are for reference only."
+                   if en else "主板时钟未校准，记录时间仅供参考")
+        A('<div class="r1-rtc-note">%s</div>' % E(rtc_msg))
+    A("</header>")
+
+    # ---------------- 结论摘要条 (Conclusion Summary Strip) ----------------
+    if en:
+        counts_html = "PASS %d | FAIL %d | WARN %d | SKIP %d" % (n_pass, n_fail, n_warn, n_skip)
+        if overall == "PASS" and scope == "info":
+            sum_lead = "Hardware inventory and passive checks only; no burn-in stress was executed."
+        elif overall == "PASS" and target_burn_skipped:
+            sum_lead = "Target burn-in stress was skipped; this document cannot serve as a pass certificate."
+        elif overall == "PASS":
+            sum_lead = "Completed %s verification with zero failing checks." % E(scope_disp)
+        else:
+            sum_lead = "One or more checks failed during %s; review highlighted findings below." % E(scope_disp)
+        A('<div class="r1-summary-strip"><div><b>Summary: </b>%s</div><div class="r1-summary-counts">%s</div></div>'
+          % (sum_lead, counts_html))
+    else:
+        counts_html = "通过 %d 项 ｜ 失败 %d 项 ｜ 告警 %d 项 ｜ 跳过 %d 项" % (n_pass, n_fail, n_warn, n_skip)
+        if overall == "PASS" and scope == "info":
+            sum_lead = "本轮仅完成硬件清单采集与基础核对，未执行老化压力测试。"
+        elif overall == "PASS" and target_burn_skipped:
+            sum_lead = "本轮未执行所选部件的老化压力测试，不能作为该部件验收依据。"
+        elif overall == "PASS":
+            sum_lead = "本轮已完成%s验证，所有参与判定项均未检出硬件故障。" % E(scope_disp)
+        else:
+            sum_lead = "本轮%s检出未通过项，请重点查看下方标红的检测结论与实测依据。" % E(scope_disp)
+        A('<div class="r1-summary-strip"><div><b>结论说明：</b>%s</div><div class="r1-summary-counts">%s</div></div>'
+          % (sum_lead, counts_html))
+
+    # ---------------- 4-Tile Executive Hardware KPI Grid ----------------
+    kpi_tiles = [
+        ("Processor (CPU)" if en else "处理器 (CPU)", kpi_cpu_val, kpi_cpu_sub),
+        ("Memory (RAM)" if en else "系统内存 (RAM)", kpi_mem_val, kpi_mem_sub),
+        ("Accelerators (GPU)" if en else "加速卡 (GPU)", kpi_gpu_val, kpi_gpu_sub),
+        ("Storage & Power" if en else "存储与供电", kpi_sto_val, kpi_sto_sub),
+    ]
+    A('<div class="r1-kpi-grid">')
+    for klbl, kval, ksub in kpi_tiles:
+        A('<div class="r1-kpi-card"><div class="r1-kpi-label">%s</div>'
+          '<div class="r1-kpi-val">%s</div><div class="r1-kpi-sub">%s</div></div>'
+          % (E(klbl), E(kval), E(ksub)))
+    A("</div>")
+
+    A('<div class="r1-body">')
+
+    cover = (EN_SCOPE_COVER if en else SCOPE_COVER).get(scope)
     if cover and not scope_missing and not target_burn_skipped:
         A('<div class="notice notice-info">%s</div>' % cover)
 
-    # 「本轮选的那个部件不在这台机器上」——选了显卡专项、机器却没有独立显卡。
-    #
-    # ⚠️ 这一条判 FAIL，但 FAIL 的含义是**「这一轮作废」，不是「这台机器坏了」**，
-    #    所以**绝不能**套用下面那句「本机存在未通过项，不建议出货」——
-    #    没装显卡的机器本身一点毛病都没有，那句话会把一台好机器拦在出货前
-    #    （一号红线：能力缺失 ≠ 硬件故障）。
-    #    和上面 no_results 那一支是同一类措辞：说这一轮没跑成，不说硬件不好。
     if no_results:
-        # 措辞只说"这次测试没跑成"，不说机器有问题——两码事
-        A('<div class="notice notice-warn"><b>本次测试未产生任何判定结果，'
-          "本报告无效。</b>测试过程未能正常完成，请重新测试后以新报告为准。</div>")
+        if en:
+            A('<div class="notice notice-warn"><b>No check results were recorded; this report is invalid.</b> '
+              "The test run did not complete normally. Please re-run and use the new report.</div>")
+        else:
+            A('<div class="notice notice-warn"><b>本次测试未产生任何判定结果，'
+              "本报告无效。</b>测试过程未能正常完成，请重新测试后以新报告为准。</div>")
     elif scope_missing:
-        A('<div class="notice notice-warn"><b>本轮测试未执行：所选的测试范围'
-          "（%s）在本机上没有可测的部件。</b>"
-          "<b>这不是硬件故障</b> —— 本机未安装该部件，测试无从进行。"
-          "请确认是不是选错了测试范围、或者测错了机器，重新测试后以新报告为准。</div>"
-          % E(scope_cn(meta)))
+        if en:
+            A('<div class="notice notice-warn"><b>Run aborted: no target component found for %s.</b> '
+              "<b>This is not a hardware fault</b> — the selected component is not installed in this server.</div>"
+              % E(scope_disp))
+        else:
+            A('<div class="notice notice-warn"><b>本轮测试未执行：所选的测试范围'
+              "（%s）在本机上没有可测的部件。</b>"
+              "<b>这不是硬件故障</b> —— 本机未安装该部件，测试无从进行。"
+              "请确认是不是选错了测试范围、或者测错了机器，重新测试后以新报告为准。</div>"
+              % E(scope_disp))
     elif overall == "FAIL":
-        A('<div class="notice notice-warn"><b>本机存在未通过项，不建议出货。</b>'
-          "请查看下方标红的测试项详情。</div>")
+        if en:
+            A('<div class="notice notice-warn"><b>One or more checks failed; do not ship this server.</b> '
+              "Inspect the red-highlighted items below.</div>")
+        else:
+            A('<div class="notice notice-warn"><b>本机存在未通过项，不建议出货。</b>'
+              "请查看下方标红的测试项详情。</div>")
     elif target_burn_skipped:
-        # ⚠️ 措辞里一个字都不许扣到硬件头上：没压测是流程没走完，
-        #    不是这台机器有毛病（一号红线）。但也绝不能含糊过去 ——
-        #    这份报告**不能**当这个部件的验收依据，必须直说。
-        A('<div class="notice notice-warn"><b>本轮选择的是%s，但该部件的老化压力测试'
-          "<b>未执行</b>，本报告不能作为该部件的验收依据。</b>"
-          "<b>这不是硬件故障</b> —— 已采集到的硬件信息与检查结论照常有效，"
-          "只是这一轮没有对它做老化测试。%s请重新测试并完成该项后以新报告为准。</div>"
-          % (E(scope_cn(meta)),
-             ("原因：%s。" % E_rich(target_burn_why)) if target_burn_why else ""))
+        if en:
+            A('<div class="notice notice-warn"><b>%s was selected, but burn-in stress was NOT executed; '
+              "this report cannot be used for acceptance.</b> "
+              "<b>This is not a hardware fault</b> — inventory and passive checks remain valid. %s</div>"
+              % (E(scope_disp), ("Reason: %s." % E_rich(target_burn_why)) if target_burn_why else ""))
+        else:
+            A('<div class="notice notice-warn"><b>本轮选择的是%s，但该部件的老化压力测试'
+              "<b>未执行</b>，本报告不能作为该部件的验收依据。</b>"
+              "<b>这不是硬件故障</b> —— 已采集到的硬件信息与检查结论照常有效，"
+              "只是这一轮没有对它做老化测试。%s请重新测试并完成该项后以新报告为准。</div>"
+              % (E(scope_disp),
+                 ("原因：%s。" % E_rich(target_burn_why)) if target_burn_why else ""))
 
-    # 告警项不影响总结论，但必须在抬头就点出来，不能只埋在下面的列表里等人翻。
-    # 缺一条内存、少接一路电源线这种事，恰恰是最容易被漏看又最该在出厂拦住的。
     warn_items = [r for r in shown if r.get("status") == "WARN"]
     if warn_items:
-        A('<div class="notice notice-warn"><b>以下 %d 项为告警，不影响总体结论，'
-          "但建议出货前确认：</b><ul style=\"margin:6px 0 0;padding-left:22px\">" % len(warn_items))
+        if en:
+            A('<div class="notice notice-warn"><b>%d warning(s) below do not fail the verdict, '
+              'but should be verified before shipment:</b><ul style="margin:6px 0 0;padding-left:22px">' % len(warn_items))
+        else:
+            A('<div class="notice notice-warn"><b>以下 %d 项为告警，不影响总体结论，'
+              '但建议出货前确认：</b><ul style="margin:6px 0 0;padding-left:22px">' % len(warn_items))
         for r in warn_items:
             A("<li>%s：%s</li>" % (E(r.get("name")), E_rich(r.get("detail"))))
         A("</ul></div>")
 
-    # ⚠️ 报告上那个时间到底是从哪儿来的，看报告的人有权知道。
-    #    1.9.7 现场那台 7542：网是通的、ping 网关 4/4 通，但那个内网出不了公网，
-    #    公网 NTP 全部拨不通，报告日期停在一个八个月前的假日期上 —— 而报告上
-    #    只写着一句"未能通过网络自动校时"，没人分得清"时间准不准"。
-    #    1.9.8 起校时有三级回退（DHCP 下发的 NTP / 默认网关 / BMC 时钟），
-    #    来源记在 meta.json 的 clock_source 里，这里如实写明。
     clock_src = str(meta.get("clock_source") or
                     ("network" if str(meta.get("clock_synced")) == "1" else "rtc"))
     if clock_src == "bmc":
-        A('<div class="notice notice-info">本机现场没有可用的网络时间源，'
-          "报告时间取自本机管理控制器（BMC）的时钟。</div>")
-    if str(meta.get("clock_suspect")) == "1":
-        # 开机后会尝试校时（见 lib/network.sh），这条通知只在校时没成功、
-        # 时间戳仍然看着不对时才出现——文案要如实反映"试过但没成"，
-        # 不能再写"现场无网络"，那已经不是这个分支的真实原因了。
-        if clock_src != "rtc":
+        if en:
+            A('<div class="notice notice-info">No network time source was reachable; report timestamps were taken from the BMC clock.</div>')
+        else:
+            A('<div class="notice notice-info">本机现场没有可用的网络时间源，'
+              "报告时间取自本机管理控制器（BMC）的时钟。</div>")
+    if str(meta.get("clock_suspect")) == "1" or clock_invalid:
+        if en:
+            A('<div class="notice notice-info">System clock could not be synchronized; timestamps are omitted or for reference only. Test results are unaffected.</div>')
+        elif clock_src != "rtc":
             A('<div class="notice notice-info">已自动校时，但测试时间戳看起来仍有异常，'
               "以下时间仅供参考，测试内容与结论不受影响。</div>")
         else:
@@ -2162,149 +2757,164 @@ def build_html(data):
               "测试时间沿用主板 RTC 原有设置，可能不准。测试内容与结论不受影响。</div>")
 
     if meta.get("data_partition") in (None, "", "none"):
-        A('<div class="notice notice-warn">本次测试未找到 U 盘数据分区，'
-          "报告曾写入 /tmp（关机即丢失）。</div>")
+        if en:
+            A('<div class="notice notice-warn">USB data partition was not found; report was written to volatile memory.</div>')
+        else:
+            A('<div class="notice notice-warn">本次测试未找到 U 盘数据分区，'
+              "报告曾写入 /tmp（关机即丢失）。</div>")
 
-    # ================================================================
-    # 一级章节编号是**动的**：单项专测里「配置核对」「性能基准」可能整节都不出现
-    # （见下面 conform_shown / bench_shown），编号写死就会冒出"一、三、四"这种断号。
-    # 二级编号跟着当前一级走，所以下面几个 SUB 都读 sec_no[0]。
     CN_SEC = ("一", "二", "三", "四", "五", "六", "七", "八")
     sec_no = [0]
 
-    def SEC(title):
+    def SEC(title_zh, title_en=None):
         sec_no[0] += 1
-        return "<h2>%s、%s</h2>" % (CN_SEC[sec_no[0] - 1], title)
+        if en:
+            return "<h2>%d. %s</h2>" % (sec_no[0], title_en or title_zh)
+        return "<h2>%s、%s</h2>" % (CN_SEC[sec_no[0] - 1], title_zh)
 
-    # ---- 这一轮的报告里，硬件清单出哪几张表 ----
-    #
-    # 全量 / 仅导出信息：全都出。单项专测：只出「平台身份 + 被测部件」——
-    # 一份硬盘测试单上不需要写这台机器插了什么网卡、什么显卡（见 SCOPE_KEEP）。
-    scope_all = scope in ("full", "info")
-    cpu_detail = scope_all or scope == "cpu"     # 逐路频率 / 缓存 / 虚拟化那一块
-    mem_detail = scope_all or scope == "mem"     # 逐条内存明细表
+    cpu_detail = scope_all or scope == "cpu"
+    mem_detail = scope_all or scope == "mem"
     show_disk_inv = scope_all or scope == "disk"
     show_gpu_inv = scope_all or scope == "gpu"
     show_nic_inv = scope_all
     show_psu_inv = scope_all
 
-    A(SEC("硬件清单"))
+    A(SEC("硬件清单", "Hardware Inventory"))
     if not scope_all:
-        A('<p class="sub">本轮是%s，下表只列出<b>整机身份</b>与<b>本轮实际测试的部件</b>。'
-          "这台机器上其它部件的详细信息本轮未列入本报告。</p>" % E(scope_cn(meta)))
+        if en:
+            A('<p class="sub">Scope is %s; tables below list platform identity and tested components only.</p>' % E(scope_disp))
+        else:
+            A('<p class="sub">本轮是%s，下表只列出<b>整机身份</b>与<b>本轮实际测试的部件</b>。'
+              "这台机器上其它部件的详细信息本轮未列入本报告。</p>" % E(scope_disp))
 
     inv_no = [0]
 
-    def INV(title):
+    def INV(title_zh, title_en=None):
         inv_no[0] += 1
-        return "<h3>1.%d %s</h3>" % (inv_no[0], title)
+        return "<h3>1.%d %s</h3>" % (inv_no[0], (title_en or title_zh) if en else title_zh)
 
-    A(INV("整机"))
-    A(kv_block(sysinfo))
+    A(INV("整机", "System"))
+    A(kv_block(sysinfo, lang=lang))
 
-    A(INV("CPU"))
+    A(INV("CPU", "CPU"))
     cpus = data.cpus()
-    A(table(cpus, "未检测到 CPU 信息"))
+    A(table(cpus, "No CPU information detected" if en else "未检测到 CPU 信息", lang=lang))
     cs = data.cpu_summary()
-    if cs and cpu_detail:
-        A(kv_block(OrderedDict([
-            ("逻辑处理器", cs.get("CPU(s)")),
-            ("每核线程", cs.get("Thread(s) per core")),
-            ("每路核心", cs.get("Core(s) per socket")),
-            ("物理插槽", cs.get("Socket(s)")),
-            ("NUMA 节点", cs.get("NUMA node(s)")),
-            ("架构", cs.get("Architecture")),
-            # lscpu 给的是 `55 MiB (2 instances)` —— 一份中文报告里挂个
-            # 英文尾巴，客户还得猜 instances 是什么。数字（总量和组数）不动。
-            ("L3 缓存", re.sub(r"\s*\(\s*(\d+)\s+instances?\s*\)", r"（共 \1 组）",
-                               cs.get("L3 cache") or "") or None),
-            ("虚拟化", cs.get("Virtualization")),
-        ])))
+    pwr_lim = data.cpu_power_limit_text(lang=lang)
+    if (cs or pwr_lim) and cpu_detail:
+        cpu_kv = OrderedDict()
+        if cs:
+            cpu_kv["逻辑处理器"] = cs.get("CPU(s)")
+            cpu_kv["每核线程"] = cs.get("Thread(s) per core")
+            cpu_kv["每路核心"] = cs.get("Core(s) per socket")
+            cpu_kv["物理插槽"] = cs.get("Socket(s)")
+            cpu_kv["NUMA 节点"] = cs.get("NUMA node(s)")
+            cpu_kv["架构"] = cs.get("Architecture")
+            l3_raw = cs.get("L3 cache") or ""
+            cpu_kv["L3 缓存"] = (l3_raw if en else re.sub(r"\s*\(\s*(\d+)\s+instances?\s*\)", r"（共 \1 组）", l3_raw)) or None
+            cpu_kv["虚拟化"] = cs.get("Virtualization")
+        if pwr_lim:
+            cpu_kv["功耗上限"] = pwr_lim
+        A(kv_block(cpu_kv, lang=lang))
 
-    A(INV("内存"))
+    A(INV("内存", "Memory"))
     dimms = data.dimms()
     installed_mb, visible_mb = data.mem_capacity()
     if dimms and mem_detail:
-        A('<p class="sub">已装 %d 条，主板共 %d 个内存插槽。'
-          "每条的厂商 / 颗粒型号 / 序列号如下，可逐条核对品牌与规格是否一致。</p>"
-          % (len(dimms), data.dimm_slots_total()))
+        if en:
+            A('<p class="sub">%d module(s) installed across %d total memory slots.</p>'
+              % (len(dimms), data.dimm_slots_total()))
+        else:
+            A('<p class="sub">已装 %d 条，主板共 %d 个内存插槽。'
+              "每条的厂商 / 颗粒型号 / 序列号如下，可逐条核对品牌与规格是否一致。</p>"
+              % (len(dimms), data.dimm_slots_total()))
     if installed_mb and visible_mb:
         A(kv_block(OrderedDict([
-            ("装机容量", "%d GB（%d 条）" % (installed_mb // 1024, len(dimms))),
+            ("装机容量", ("%d GB (%d modules)" if en else "%d GB（%d 条）") % (installed_mb // 1024, len(dimms))),
             ("系统识别容量", "%d GB" % (visible_mb // 1024)),
-        ])))
+        ]), lang=lang))
     if mem_detail:
-        A(table(dimms, "未检测到内存条信息"))
+        A(table(dimms, "No memory module details detected" if en else "未检测到内存条信息", lang=lang))
 
     if show_disk_inv:
-        A(INV("硬盘"))
+        A(INV("硬盘", "Storage Drives"))
         disks = data.disks(show_stress_col=disk_ran)
         if disks:
-            # 后半句指的是下面那一项判定。它被藏掉时这句话就是指向一个
-            # 报告里根本不存在的小节，所以跟着 smart_shown 走。
-            A('<p class="sub">下表为本机硬盘的型号 / 序列号 / 固件 / 容量与 SMART 健康状态。%s</p>'
-              % ("坏道类计数在压测前后的变化见下方「硬盘 SMART 复查」。" if smart_shown else ""))
-            if data.raid_pd_keys():
+            if en:
+                A('<p class="sub">Model, serial, firmware, capacity, and SMART health for installed drives.</p>')
+            else:
+                A('<p class="sub">下表为本机硬盘的型号 / 序列号 / 固件 / 容量与 SMART 健康状态。%s</p>'
+                  % ("坏道类计数在压测前后的变化见下方「硬盘 SMART 复查」。" if smart_shown else ""))
+            if data.raid_pd_keys() and not en:
                 A('<p class="sub">标注为「阵列卡 PD<i>n</i>」的是接在阵列卡后面的物理盘 —— '
                   "它们在操作系统里看不到独立的盘符，这里的信息是通过阵列卡逐块读取的。</p>")
-        A(table(disks, "未检测到本机硬盘"))
+        A(table(disks, "No local drives detected" if en else "未检测到本机硬盘", lang=lang))
 
-        # 阵列卡跟着硬盘走：盘挂在它后面，测硬盘的人一定要知道中间隔着什么卡
-        A(INV("阵列卡"))
-        A(table(data.raid(), "未安装阵列卡"))
+        A(INV("阵列卡", "RAID / HBA Controllers"))
+        A(table(data.raid(), "No RAID controller installed" if en else "未安装阵列卡", lang=lang))
 
     if show_nic_inv:
-        A(INV("网卡"))
+        A(INV("网卡", "Network Interfaces"))
         nics = data.nics()
         if nics:
-            A('<p class="sub">每个网口都会拉起链路、用 DHCP 取地址并 ping 默认网关；'
-              "未接网线的口显示「未连接链路」，不计为故障。</p>")
-            if data.virtual_nics():
-                A('<p class="sub">表中标注「不参与判定」的是本机管理控制器（BMC）'
-                  "在操作系统里注册的虚拟网口，它是管理通道、不是这台机器对外的网口，"
-                  "本身不接网线也拿不到网关，因此不计入网口数量、也不参与任何判定。</p>")
-        A(table(nics, "未检测到物理网卡"))
+            if en:
+                A('<p class="sub">Each physical port is brought up, tested via DHCP and gateway ping; unplugged ports do not fail the verdict.</p>')
+            else:
+                A('<p class="sub">每个网口都会拉起链路、用 DHCP 取地址并 ping 默认网关；'
+                  "未接网线的口显示「未连接链路」，不计为故障。</p>")
+                if data.virtual_nics():
+                    A('<p class="sub">表中标注「不参与判定」的是本机管理控制器（BMC）'
+                      "在操作系统里注册的虚拟网口，它是管理通道、不是这台机器对外的网口，"
+                      "本身不接网线也拿不到网关，因此不计入网口数量、也不参与任何判定。</p>")
+        A(table(nics, "No physical network interfaces detected" if en else "未检测到物理网卡", lang=lang))
 
     if show_gpu_inv:
-        A(INV("GPU 显卡"))
+        A(INV("GPU 显卡", "GPUs"))
         gpus = data.gpus()
         if gpus:
-            A(table(gpus))
+            A(table(gpus, lang=lang))
         else:
-            A('<p class="muted">未安装独立显卡</p>')
+            A('<p class="muted">%s</p>' % ("No discrete GPU installed" if en else "未安装独立显卡"))
 
     psus = []
     if show_psu_inv:
-        A(INV("电源"))
+        A(INV("电源", "Power Supplies"))
         psus = data.psus()
-        A(table(psus, "BIOS 未提供电源信息（部分机型不上报，可从 BMC 查看）"))
-    # 有些主板（实测 Supermicro X11DPG-QT）DMI type 39 里除了位置和状态之外
-    # 一格都没填 —— 厂商/型号/序列号是 dmidecode 的 <BAD INDEX>，额定功率是
-    # 0xFFFF。我们把这些原样印出去过，客户拿到的是四格乱码和「65535 W」，
-    # 每台机器都得口头解释一遍。现在改成显示破折号，并且把"为什么是破折号"
-    # 直接写在表下面 —— 少一次解释，也少一次被当成漏采。
+        A(table(psus, "Not reported by BIOS" if en else "BIOS 未上报", lang=lang))
     if any(not any(p.get(k) for k in ("厂商", "型号", "序列号", "额定功率"))
            for p in psus):
-        A('<p class="sub">本机 BIOS 未填写部分电源模块的厂商 / 型号 / 序列号 / 额定功率，'
-          "表中显示为「—」。这几项由主板 BIOS 提供，读不到不代表电源有问题 —— "
-          "电源是否在位、是否进电，以第二节「电源」那一项的结论为准。</p>")
+        if en:
+            A('<p class="sub">Some PSU identity fields were left blank by BIOS and are shown as "—". Refer to the Power Supply check below for presence and AC status.</p>')
+        else:
+            A('<p class="sub">本机 BIOS 未填写部分电源模块的厂商 / 型号 / 序列号 / 额定功率，'
+              "表中显示为「—」。这几项由主板 BIOS 提供，读不到不代表电源有问题 —— "
+              "电源是否在位、是否进电，以第二节「电源」那一项的结论为准。</p>")
 
-    # 判定行的渲染，三个小节共用一份
+    # 判定行的渲染，三个小节共用一份（结构化现代检验表）
     def result_list(rows):
+        if not rows:
+            return
+        h_name = "Check Item" if en else "检测项目"
+        h_st = "Status" if en else "状态"
+        h_det = "Basis & Measured Detail" if en else "判定依据与实测说明"
+        A('<div class="tablewrap"><table class="check-table"><thead><tr>'
+          '<th>%s</th><th>%s</th><th>%s</th></tr></thead><tbody>'
+          % (h_name, h_st, h_det))
         for r in rows:
             st = r.get("status", "SKIP")
-            A('<div class="result-row r-%s">' % st)
-            A('<span class="badge b-%s">%s</span>' % (st, st))
-            A('<span class="rn">%s</span>' % E(r.get("name")))
-            A('<span class="rd">%s</span>' % E_rich(r.get("detail")))
-            A("</div>")
+            A('<tr class="result-row r-%s">'
+              '<td class="ck-name"><span class="rn">%s</span></td>'
+              '<td class="ck-st"><span class="badge b-%s">%s</span></td>'
+              '<td class="ck-detail"><span class="rd">%s</span></td></tr>'
+              % (st, E(r.get("name")), st, st, E_rich(r.get("detail"))))
+        A("</tbody></table></div>")
 
     def metrics_of(group):
         return [m for m in data.metrics if m.get("group") == group]
 
     def metric_kv(group):
         return kv_block(OrderedDict(
-            (metric_key_cn(m.get("key")), m.get("value")) for m in metrics_of(group)))
+            (metric_key_cn(m.get("key")), m.get("value")) for m in metrics_of(group)), lang=lang)
 
     def metric_table(group, col="项目"):
         """把一组零散数值排成两列表格。
@@ -2314,7 +2924,7 @@ def build_html(data):
         """
         return table([OrderedDict([(col, metric_key_cn(m.get("key"))),
                                    ("实测值", m.get("value"))])
-                      for m in metrics_of(group)])
+                      for m in metrics_of(group)], lang=lang)
 
     # 这里以前还有一个 metric_value(key)：按 key 去 bench 组里捞一个数。
     # 它唯一的调用点是那张"实测数值汇总"表，表删掉之后函数留在了原地 ——
@@ -2340,207 +2950,183 @@ def build_html(data):
     conform_shown = bool(conform_rows or plat or conf_m or fwrows)
 
     if conform_shown:
-        A(SEC("配置核对"))
-        A('<p class="sub">这一节回答的是「这台机器装的东西对不对、齐不齐、一不一致」。'
-          "同规格的部件在同一台机器里应当型号一致、固件版本一致；"
-          "整机序列号在主板与管理控制器两处应当对得上。</p>")
+        A(SEC("配置核对", "Configuration Verification"))
+        if en:
+            A('<p class="sub">Verifies component uniformity, firmware consistency, and platform profile settings.</p>')
+        else:
+            A('<p class="sub">这一节回答的是「这台机器装的东西对不对、齐不齐、一不一致」。'
+              "同规格的部件在同一台机器里应当型号一致、固件版本一致；"
+              "整机序列号在主板与管理控制器两处应当对得上。</p>")
 
         conf_no = [0]
 
-        def CSUB(title):
+        def CSUB(title_zh, title_en=None):
             conf_no[0] += 1
-            return "<h3>%d.%d %s</h3>" % (sec_no[0], conf_no[0], title)
+            return "<h3>%d.%d %s</h3>" % (sec_no[0], conf_no[0], (title_en or title_zh) if en else title_zh)
 
-        A(CSUB("核对结论"))
+        A(CSUB("核对结论", "Verification Summary"))
         if conform_rows:
             result_list(conform_rows)
         else:
-            A('<p class="muted">本次未产生配置核对结论。</p>')
+            A('<p class="muted">%s</p>' % ("No configuration checks recorded." if en else "本次未产生配置核对结论。"))
 
         if plat:
-            A(CSUB("平台关键设置"))
-            A('<p class="sub">以下为操作系统读到的实际状态，可与订单要求逐项比对。'
-              "这些是主板设置项，与硬件好坏无关。</p>")
+            A(CSUB("平台关键设置", "Platform Settings"))
+            if en:
+                A('<p class="sub">Actual firmware/OS platform settings observed; informational only.</p>')
+            else:
+                A('<p class="sub">以下为操作系统读到的实际状态，可与订单要求逐项比对。'
+                  "这些是主板设置项，与硬件好坏无关。</p>")
             A(metric_kv("platform"))
 
         if conf_m:
-            A(CSUB("核对依据的实测值"))
-            A('<p class="sub">上面每一条结论所依据的原始读数，逐项列在这里。</p>')
+            A(CSUB("核对依据的实测值", "Supporting Measurements"))
+            if en:
+                A('<p class="sub">Measured values backing the verification items above.</p>')
+            else:
+                A('<p class="sub">上面每一条结论所依据的原始读数，逐项列在这里。</p>')
             A(metric_table("conform"))
 
         if fwrows:
-            A(CSUB("固件版本清单"))
-            A('<p class="sub">同一批次的机器，这张表应当逐行一致。'
-              "本表只汇总本机实测到的版本号，不做批次间比对。</p>")
-            A(table(fwrows))
+            A(CSUB("固件版本清单", "Firmware Inventory"))
+            if en:
+                A('<p class="sub">Summary of observed firmware revisions across components in this server.</p>')
+            else:
+                A('<p class="sub">同一批次的机器，这张表应当逐行一致。'
+                  "本表只汇总本机实测到的版本号，不做批次间比对。</p>")
+            A(table(fwrows, lang=lang))
 
-    # ================================================================
-    # 性能基准：整段只在真的测了才出现。
-    # 一台不做性能验收的机器，报告里多出一节全是 SKIP 的"基准"只会招来提问。
-    #
-    # ⚠️ 判据只能是**这一节真的画得出东西**（有判定行、或有逐盘带宽表），
-    #    不能把 metrics_of("bench") 也算进来。bench 组的指标在这一节里
-    #    **一格都不单独印** —— 每个数字都已经写在对应那条结论的句子里
-    #    （见下面那段"不要再加实测数值汇总表"）。拿它当判据的话，
-    #    出现"有 bench 指标、但一条 bench 判定都没有"的 run-dir 时，
-    #    画出来的是一个只有标题和导语、底下什么都没有的空章节。
     bench_disk = data.bench_disk_rows()
     bench_shown = bool(bench_rows or bench_disk)
     if bench_shown:
-        A(SEC("性能基准"))
-        A('<p class="sub">以下数值在机器空闲时测得（不与老化压测同时进行，'
-          "否则数值会被互相干扰）。<b>本节只如实报出实测数值，不做合格与否的判断，"
-          "也不影响整机结论</b> —— 不同用途对性能的要求各不相同，"
-          "请对照贵方的验收要求核对这些数值。</p>")
+        A(SEC("性能基准", "Performance Benchmarks"))
+        if en:
+            A('<p class="sub">Measured on an idle system prior to burn-in. <b>Measured values are reported as-is with no pass/fail threshold and do not affect the overall verdict.</b></p>')
+        else:
+            A('<p class="sub">以下数值在机器空闲时测得（不与老化压测同时进行，'
+              "否则数值会被互相干扰）。<b>本节只如实报出实测数值，不做合格与否的判断，"
+              "也不影响整机结论</b> —— 不同用途对性能的要求各不相同，"
+              "请对照贵方的验收要求核对这些数值。</p>")
         bench_no = [0]
 
-        def BSUB(title):
+        def BSUB(title_zh, title_en=None):
             bench_no[0] += 1
-            return "<h3>%d.%d %s</h3>" % (sec_no[0], bench_no[0], title)
+            return "<h3>%d.%d %s</h3>" % (sec_no[0], bench_no[0], (title_en or title_zh) if en else title_zh)
 
         if bench_rows:
-            A(BSUB("各项结论"))
+            A(BSUB("各项结论", "Benchmark Results"))
             result_list(bench_rows)
 
-        # ⚠️ **这一节不要再加"实测数值汇总"表或"测试条件"那一行。**
-        # 1.9.0 两样都加过，然后都删了 —— 上面每条结论里已经写着那个数字、
-        # 也写着它是怎么测的（问题规模多少阶、内存跑多少 MT/s 几个通道），
-        # 底下再印一遍就是同一页上同一个数出现两次。那不是排版，是堆砌。
-        #
-        # 逐盘带宽是**另一组数**（结论那一行给不出逐盘明细），所以下面那张表留着。
         if bench_disk:
-            # 标题和导语跟着**这张表里真有的方向**走。现场没确认破坏性写入时
-            # 只测得到读，写那一列整个不画（见 bench_disk_rows）——
-            # 标题却还写着"读写"，就是说得比测得多（report-policy 六-4）。
-            #
-            # ⚠️ 两个标题都写成**字面量**，不要拿 "硬盘%s带宽" 拼。
-            #    lib/bench.sh 的判定文案里有一句「逐盘数值见下方「X」」指着它，
-            #    tests/test-hw-checks.sh 靠"这两个字面量在两个文件里都得有"
-            #    来对账；拼出来的字符串 grep 不到，那条对账就成了摆设。
             if any("顺序写带宽" in r for r in bench_disk):
-                title, way = "硬盘顺序读写带宽", "顺序读写"
+                title, title_en, way = "硬盘顺序读写带宽", "Sequential Read/Write Disk Bandwidth", "顺序读写"
                 safety = ""
             else:
-                title, way = "硬盘顺序读带宽", "顺序读"
-                # 只测了读的时候把"没写盘"这件事就地说清楚。客户看到「硬盘带宽」
-                # 四个字，第一个念头就是"你们是不是把我盘上的数据冲了" ——
-                # 等他打电话来问就晚了（lib/bench.sh 那条结论里也写了同一句）。
+                title, title_en, way = "硬盘顺序读带宽", "Sequential Read Disk Bandwidth", "顺序读"
                 safety = "本项全程只从硬盘读取、未向硬盘写入任何数据，盘上原有数据不受影响。"
-            A(BSUB(title))
-            A('<p class="sub">128KB 大块%s，逐块单独测量。%s'
-              "「测试口径」一列是本次实际使用的参数，格式为"
-              "「引擎_方向_块大小_队列深度_线程数」。</p>" % (way, safety))
-            A(table(bench_disk))
+            A(BSUB(title, title_en))
+            if en:
+                A('<p class="sub">128KB sequential transfer per drive. Read-only mode writes zero bytes to storage.</p>')
+            else:
+                A('<p class="sub">128KB 大块%s，逐块单独测量。%s'
+                  "「测试口径」一列是本次实际使用的参数，格式为"
+                  "「引擎_方向_块大小_队列深度_线程数」。</p>" % (way, safety))
+            A(table(bench_disk, lang=lang))
 
     budget = meta.get("budget") or {}
 
     def bsec(key):
-        """budget 里的秒数，读不出来当 0。老 run-dir 可能整个没有 budget 段。"""
         try:
             return int(budget.get(key) or 0)
         except (TypeError, ValueError):
             return 0
 
-    # 「仅导出硬件信息」那一档一个压测都没跑，这一节里剩下的是采集、电源、
-    # 网卡连通性、开机内核日志这些检查 —— 顶着「压力测试结果」的标题就是
-    # 说得比做得多（report-policy 六-4）。标题跟着实际内容走。
     burn_ran = bsec("cpu_secs") + bsec("mem_secs") + bsec("gpu_secs") + bsec("disk_secs") > 0
 
     # ================================================================
-    A(SEC("压力测试结果" if burn_ran else "其他检查结论"))
+    A(SEC("压力测试结果", "Stress Test Results") if burn_ran else SEC("其他检查结论", "Additional Checks"))
     sub_prefix = sec_no[0]
 
     if burn_ran:
         dur = OrderedDict([
-            ("测试模式", profile_text(meta.get("profile"))),
-            ("计划总时长", fmt_dur(meta.get("planned_secs"))),
-            ("实际总耗时", fmt_dur(meta.get("elapsed_secs"))),
+            ("测试模式" if not en else "Profile", prof_disp),
+            ("计划总时长" if not en else "Planned Duration", fmt_dur(meta.get("planned_secs"))),
+            ("实际总耗时" if not en else "Actual Elapsed", fmt_dur(meta.get("elapsed_secs"))),
         ])
-        # 「XX 压测时长 0秒」和那一项没出现在报告里是一回事，藏就一起藏干净。
-        # 硬盘那一行 1.7.6 起就是这么做的，单项专测把同一条规矩推到其余三项：
-        # 只测 CPU 的那一轮里印一行「内存压测时长 0秒」，读的人第一反应是
-        # "内存压测失败了"，而实际上这一轮压根没打算测内存。
-        for label, key, shown in (
-            ("CPU 压测时长",  "cpu_secs",  bsec("cpu_secs") > 0),
-            ("内存压测时长",  "mem_secs",  bsec("mem_secs") > 0),
-            # 硬盘那一行跟着 disk_ran 走而不是秒数：跳过硬盘压测时它和那行 SKIP
-            # 是成对藏的（见上面 DISK_STRESS_ROWS 那段）。
-            ("硬盘压测时长",  "disk_secs", disk_ran),
-            ("GPU 压测时长",  "gpu_secs",  bsec("gpu_secs") > 0),
+        for label_zh, label_en, key, is_shown in (
+            ("CPU 压测时长", "CPU Stress Duration", "cpu_secs", bsec("cpu_secs") > 0),
+            ("内存压测时长", "Memory Stress Duration", "mem_secs", bsec("mem_secs") > 0),
+            ("硬盘压测时长", "Disk Stress Duration", "disk_secs", disk_ran),
+            ("GPU 压测时长", "GPU Stress Duration", "gpu_secs", bsec("gpu_secs") > 0),
         ):
-            if shown:
-                dur[label] = fmt_dur(budget.get(key))
-        # 性能基准跑在压测之前，占的是"实际总耗时"里的一段。不写出来的话，
-        # 各项压测时长加起来对不上总耗时，客户会以为报告算错了。
+            if is_shown:
+                dur[label_en if en else label_zh] = fmt_dur(budget.get(key))
         if bsec("bench_secs") > 0:
-            dur["性能基准耗时"] = fmt_dur(budget.get("bench_secs"))
-        A(kv_block(dur))
+            dur["Benchmark Duration" if en else "性能基准耗时"] = fmt_dur(budget.get("bench_secs"))
+        A(kv_block(dur, lang=lang))
 
-        # 导语也跟着实际跑了几项走。只压了一项的时候"三项并发"是句假话。
-        conc = [n for n, k in (("CPU", "cpu_secs"), ("内存", "mem_secs"), ("GPU", "gpu_secs"))
+        conc = [n for n, k in (("CPU", "cpu_secs"), ("Memory" if en else "内存", "mem_secs"), ("GPU", "gpu_secs"))
                 if bsec(k) > 0]
-        if len(conc) > 1:
-            lead = "%s 三项并发压测（互不占用彼此的时间，选多长测多长）。" % " / ".join(conc) \
-                if len(conc) == 3 else \
-                "%s 并发压测（互不占用彼此的时间，选多长测多长）。" % " / ".join(conc)
-        elif len(conc) == 1:
-            lead = "本轮为 %s 专项压测，全部时长都用在这一项上。" % conc[0]
+        if en:
+            lead = "Concurrent %s stress run." % " / ".join(conc) if len(conc) > 1 else (
+                "Dedicated %s stress run." % conc[0] if len(conc) == 1 else "Dedicated disk stress run."
+            )
+            A('<p class="sub">%s</p>' % lead)
         else:
-            lead = "本轮为硬盘专项压测。"
-        A('<p class="sub">%s%s</p>'
-          % (lead, "硬盘单独测试，不与上述项目同时进行，所以以上时长不能直接相加算总耗时。"
-             if disk_ran and conc else ""))
+            if len(conc) > 1:
+                lead = "%s 三项并发压测（互不占用彼此的时间，选多长测多长）。" % " / ".join(conc) \
+                    if len(conc) == 3 else \
+                    "%s 并发压测（互不占用彼此的时间，选多长测多长）。" % " / ".join(conc)
+            elif len(conc) == 1:
+                lead = "本轮为 %s 专项压测，全部时长都用在这一项上。" % conc[0]
+            else:
+                lead = "本轮为硬盘专项压测。"
+            A('<p class="sub">%s%s</p>'
+              % (lead, "硬盘单独测试，不与上述项目同时进行，所以以上时长不能直接相加算总耗时。"
+                 if disk_ran and conc else ""))
     else:
-        A('<p class="sub">本轮<b>未进行老化压力测试</b>，以下为采集与配置检查阶段产生的结论。'
-          "各部件的可靠性需另行安排老化测试后才能判断。</p>")
+        if en:
+            A('<p class="sub">No burn-in stress testing was executed on this run; items below reflect inventory and passive checks only.</p>')
+        else:
+            A('<p class="sub">本轮<b>未进行老化压力测试</b>，以下为采集与配置检查阶段产生的结论。'
+              "各部件的可靠性需另行安排老化测试后才能判断。</p>")
 
-    # 二级编号动态生成：硬盘、GPU 没测的时候它们的小节整个不出现，
-    # 写死编号就会出现 2.2 后面直接跳到 2.5 这种断号。
-    # 一级编号也是动的（没跑性能基准时这一节是"三"不是"四"），所以用 sub_prefix。
     sub_no = [0]
 
-    def SUB(title):
+    def SUB(title_zh, title_en=None):
         sub_no[0] += 1
-        return "<h3>%d.%d %s</h3>" % (sub_prefix, sub_no[0], title)
+        return "<h3>%d.%d %s</h3>" % (sub_prefix, sub_no[0], (title_en or title_zh) if en else title_zh)
 
-    A(SUB("各项结论"))
+    A(SUB("各项结论", "Per-Item Results"))
     result_list(other_rows)
-
-    # ---------------- 单项专测：把那一个部件写细一点 ----------------
-    #
-    # 做单项测试的人是冲着那一个部件来的，报告理应比全量报告在这一项上更细。
-    # 三条边界：
-    #   1. **只在对应范围里出现。**全量报告一格都不多 —— 它本来就够长了。
-    #   2. **数据不在就整节不画**（老 run-dir、内核没有 EDAC、没跑 SMART），
-    #      不铺一屏 "—"。
-    #   3. 红线照旧：寿命类字段一格都不许进来，性能数字一律不判合格。
-    # （scope 在上面判定过滤那一段就取好了，这里直接用。）
 
     if scope == "cpu":
         pkg = data.pkg_temp_series()
         if len(pkg) >= 1:
-            A(SUB("逐颗 CPU 满载温度"))
-            A('<p class="sub">多路机器上一颗温度明显高于另一颗，通常是散热器安装'
-              "或风道的问题，而不是 CPU 本身有毛病。以下为压测全程的逐颗读数。</p>")
+            A(SUB("逐颗 CPU 满载温度", "Per-Socket CPU Package Temperatures"))
+            if not en:
+                A('<p class="sub">多路机器上一颗温度明显高于另一颗，通常是散热器安装'
+                  "或风道的问题，而不是 CPU 本身有毛病。以下为压测全程的逐颗读数。</p>")
             A(table([OrderedDict([
                 ("物理 CPU", "第 %d 颗" % (int(k) + 1)),
                 ("峰值温度", "%d°C" % max(v)),
                 ("平均温度", "%d°C" % round(sum(v) / len(v))),
-            ]) for k, v in sorted(pkg.items(), key=lambda kv: int(kv[0]))]))
+            ]) for k, v in sorted(pkg.items(), key=lambda kv: int(kv[0]))], lang=lang))
             if len(pkg) > 1:
                 A(svg_line_chart(
-                    [("第 %d 颗" % (int(k) + 1), v)
+                    [(("CPU %d" if en else "第 %d 颗") % (int(k) + 1), v)
                      for k, v in sorted(pkg.items(), key=lambda kv: int(kv[0]))],
-                    y_label="°C", y_suffix="°C"))
+                    y_label="°C", y_suffix="°C", lang=lang))
 
     if scope == "mem":
         ecc = data.ecc_delta_rows()
         if ecc:
-            A(SUB("逐条内存 ECC 计数（压测前后对比）"))
-            A('<p class="sub">ECC 是内存的纠错机制。<b>可纠正错误</b>已被硬件自动纠正、'
-              "数据没有出错；<b>不可纠正错误</b>才是必须更换的信号。"
-              "本表列出压测前后每一条内存的计数，便于定位是哪一条。</p>")
-            A(table(ecc))
+            A(SUB("逐条内存 ECC 计数（压测前后对比）", "Per-DIMM ECC Delta (Pre vs Post)"))
+            if not en:
+                A('<p class="sub">ECC 是内存的纠错机制。<b>可纠正错误</b>已被硬件自动纠正、'
+                  "数据没有出错；<b>不可纠正错误</b>才是必须更换的信号。"
+                  "本表列出压测前后每一条内存的计数，便于定位是哪一条。</p>")
+            A(table(ecc, lang=lang))
 
     if scope == "gpu":
         gs_detail = data.gpu_series()
@@ -2551,27 +3137,27 @@ def build_html(data):
                 for i in sorted(gs_detail, key=lambda x: int(x) if str(x).isdigit() else 0)
                 if gs_detail[i]["fan"]]
         if clocks or fans:
-            A(SUB("逐卡满载频率 / 风扇曲线"))
-            A('<p class="sub">满载期间的实测读数。频率随温度下降是显卡的正常保护行为；'
-              "这里<b>只如实报出读数，不做合格与否的判断</b>——"
-              "不同型号的显卡满载频率差别很大，请对照该型号的规格核对。</p>")
+            A(SUB("逐卡满载频率 / 风扇曲线", "Per-GPU Clock & Fan Curves"))
+            if not en:
+                A('<p class="sub">满载期间的实测读数。频率随温度下降是显卡的正常保护行为；'
+                  "这里<b>只如实报出读数，不做合格与否的判断</b>——"
+                  "不同型号的显卡满载频率差别很大，请对照该型号的规格核对。</p>")
             if clocks:
-                A(svg_line_chart(clocks, y_label="MHz", y_suffix="MHz"))
+                A(svg_line_chart(clocks, y_label="MHz", y_suffix="MHz", lang=lang))
             if fans:
-                A(svg_line_chart(fans, y_label="%", y_suffix="%"))
+                A(svg_line_chart(fans, y_label="%", y_suffix="%", lang=lang))
 
     if scope == "disk":
         sm = data.smart_delta_rows()
         if sm:
-            A(SUB("逐盘 SMART 关键项（压测前后对比）"))
-            A('<p class="sub">下表为每块盘在压测前后的关键计数。'
-              "<b>数值没有变化说明这一轮压测没有引入新的坏道</b>；"
-              "「—」表示该型号的盘不提供这一项。"
-              "本表只列参与判定的项目。</p>")
-            A(table(sm))
+            A(SUB("逐盘 SMART 关键项（压测前后对比）", "Per-Drive SMART Delta (Pre vs Post)"))
+            if not en:
+                A('<p class="sub">下表为每块盘在压测前后的关键计数。'
+                  "<b>数值没有变化说明这一轮压测没有引入新的坏道</b>；"
+                  "「—」表示该型号的盘不提供这一项。"
+                  "本表只列参与判定的项目。</p>")
+            A(table(sm, lang=lang))
 
-    # 判定阈值从 meta.json 取实际生效的值——现场可以在 klburn.conf 里覆盖，
-    # 报告里写死一份就会和实际判定对不上。老的 run-dir 没有这一段，用默认值兜底。
     def thr(key, default):
         try:
             v = (meta.get("thresholds") or {}).get(key)
@@ -2579,53 +3165,62 @@ def build_html(data):
         except (TypeError, ValueError):
             return default
 
-    # ---------------- CPU 曲线 ----------------
     CPU_TEMP_WARN, CPU_TEMP_FAIL = thr("cpu_temp_warn", 95), thr("cpu_temp_fail", 100)
     GPU_TEMP_WARN, GPU_TEMP_FAIL = thr("gpu_temp_warn", 90), thr("gpu_temp_fail", 95)
-    # 显卡那两条线正常情况下是**卡自己报的**降频/关机温度（见 lib/gpu.sh）。
-    # 报告里出现一条线，看的人第一个问题就是"这条线哪来的"，所以要说清楚。
     gpu_thr_src = ""
     try:
         if int((meta.get("thresholds") or {}).get("gpu_temp_from_card") or 0) == 1:
-            gpu_thr_src = "，两条线均取自显卡自身上报的限值"
+            gpu_thr_src = ", both reported by GPU firmware" if en else "，两条线均取自显卡自身上报的限值"
     except (TypeError, ValueError):
         gpu_thr_src = ""
     phase_series = data.sys_series_by_phase()
 
-    def render_sys_phase(title, note, series):
+    def render_sys_phase(title_zh, title_en, note_zh, note_en, series):
         temps, freqs, powers = series
         if not (temps or freqs or powers):
             return
-        A(SUB(title))
-        A('<p class="sub">%s</p>' % note)
+        A(SUB(title_zh, title_en))
+        A('<p class="sub">%s</p>' % (note_en if en else note_zh))
         if temps:
-            A('<p class="sub">温度峰值 %d°C（告警线 %s°C，判故障线 %s°C）</p>'
-              % (max(temps), CPU_TEMP_WARN, CPU_TEMP_FAIL))
-            A(svg_line_chart([("CPU 温度", temps)], y_label="°C", y_suffix="°C"))
+            if en:
+                A('<p class="sub">Peak Temperature %d°C (Warn %s°C, Fail %s°C)</p>'
+                  % (max(temps), CPU_TEMP_WARN, CPU_TEMP_FAIL))
+            else:
+                A('<p class="sub">温度峰值 %d°C（告警线 %s°C，判故障线 %s°C）</p>'
+                  % (max(temps), CPU_TEMP_WARN, CPU_TEMP_FAIL))
+            A(svg_line_chart([("CPU Temp" if en else "CPU 温度", temps)], y_label="°C", y_suffix="°C", lang=lang))
+        else:
+            A('<p class="sub">%s</p>' % ("Platform did not report CPU temperature." if en else "平台未提供温度读数"))
         if freqs:
-            A(svg_line_chart([("CPU 平均频率", freqs)], y_label="MHz", y_suffix="MHz"))
+            A(svg_line_chart([("CPU Avg Freq" if en else "CPU 平均频率", freqs)], y_label="MHz", y_suffix="MHz", lang=lang))
         if powers:
-            A('<p class="sub">封装功耗峰值 %d W（读自 RAPL 能量计数器，多路 CPU 已求和）</p>'
-              % max(powers))
-            A(svg_line_chart([("CPU 封装功耗", powers)], y_label="W", y_suffix="W"))
+            if en:
+                A('<p class="sub">Peak Package Power %d W (summed across sockets)</p>' % max(powers))
+            else:
+                A('<p class="sub">封装功耗峰值 %d W（读自 RAPL 能量计数器，多路 CPU 已求和）</p>'
+                  % max(powers))
+            A(svg_line_chart([("CPU Package Power" if en else "CPU 封装功耗", powers)], y_label="W", y_suffix="W", lang=lang))
 
     render_sys_phase(
         "CPU 温度 / 频率 / 功耗曲线",
+        "CPU Temperature / Frequency / Power",
         "采样间隔 5 秒，以下曲线仅覆盖 CPU / 内存并发压测阶段。"
         "硬盘压测单独计时，不混入本图；读不到的项目不画图，不影响判定。",
+        "5s sampling interval covering the concurrent CPU/memory burn-in phase.",
         phase_series.get("cpu", ([], [], [])),
     )
     render_sys_phase(
         "硬盘压测期间 CPU 温度 / 频率 / 功耗曲线",
+        "CPU Telemetry During Disk Stress",
         "采样间隔 5 秒。硬盘压测与 CPU / 内存 / GPU 分开计时，"
         "以下读数只记录硬盘阶段，不代表 CPU / 内存满载表现。",
+        "5s sampling interval recorded during the dedicated disk stress phase.",
         phase_series.get("disk", ([], [], [])),
     )
 
-    # ---------------- GPU 曲线 ----------------
     gs = data.gpu_series()
     if gs:
-        A(SUB("GPU 温度 / 功耗曲线"))
+        A(SUB("GPU 温度 / 功耗曲线", "GPU Temperature / Power"))
         temp_series, power_series = [], []
         card_means, peak_candidates, peak_p = [], [], []
         for idx in sorted(gs.keys(), key=lambda x: int(x) if str(x).isdigit() else 0):
@@ -2642,56 +3237,33 @@ def build_html(data):
                                     key=lambda x: (x[0], -int(x[1])
                                                    if str(x[1]).isdigit() else 0))
             all_card_avg = sum(card_means) / len(card_means)
-            A('<p class="sub">全部 %d 张卡全程平均温度 %.1f°C；最高温为 GPU%s %d°C'
-              '（告警线 %s°C，判故障线 %s°C%s）</p>'
-              % (len(card_means), all_card_avg, E(top_idx), top_temp,
-                 GPU_TEMP_WARN, GPU_TEMP_FAIL, gpu_thr_src))
-        A(svg_line_chart(temp_series, y_label="°C", y_suffix="°C"))
+            if en:
+                A('<p class="sub">Average across %d GPU(s): %.1f°C; peak GPU%s %d°C (Warn %s°C, Fail %s°C%s)</p>'
+                  % (len(card_means), all_card_avg, E(top_idx), top_temp,
+                     GPU_TEMP_WARN, GPU_TEMP_FAIL, gpu_thr_src))
+            else:
+                A('<p class="sub">全部 %d 张卡全程平均温度 %.1f°C；最高温为 GPU%s %d°C'
+                  '（告警线 %s°C，判故障线 %s°C%s）</p>'
+                  % (len(card_means), all_card_avg, E(top_idx), top_temp,
+                     GPU_TEMP_WARN, GPU_TEMP_FAIL, gpu_thr_src))
+        A(svg_line_chart(temp_series, y_label="°C", y_suffix="°C", lang=lang))
         if peak_p:
-            A('<p class="sub">逐卡功耗峰值：%s</p>' % E("、".join(peak_p)))
-        A(svg_line_chart(power_series, y_label="W", y_suffix="W"))
-        A('<p class="sub">采样间隔 5 秒，数据取自显卡驱动的实时读数。'
-          "图中只显示成功取得的采样点；采样失败处不沿用旧值补齐。</p>")
+            if en:
+                A('<p class="sub">Per-GPU Peak Power: %s</p>' % E(", ".join(peak_p)))
+            else:
+                A('<p class="sub">逐卡功耗峰值：%s</p>' % E("、".join(peak_p)))
+        A(svg_line_chart(power_series, y_label="W", y_suffix="W", lang=lang))
+        if en:
+            A('<p class="sub">5s sampling from GPU driver telemetry; missed samples are not backfilled.</p>')
+        else:
+            A('<p class="sub">采样间隔 5 秒，数据取自显卡驱动的实时读数。'
+              "图中只显示成功取得的采样点；采样失败处不沿用旧值补齐。</p>")
 
-    # ---------------- fio ----------------
     fio = data.fio_results()
     if fio:
-        A(SUB("硬盘性能数据"))
-        A(table(fio))
+        A(SUB("硬盘性能数据", "Disk Stress Throughput"))
+        A(table(fio, lang=lang))
 
-    # ---------------- 指标 ----------------
-    # 判的是我们、不是机器的指标，和 INTERNAL_ONLY_ROWS 同一把尺子：
-    # 「失败压测项」是 stress-ng 内部子测试的失败计数，客户看到一个 0
-    # 既不知道分母是多少，也不知道它和上面那条 PASS 有什么区别 ——
-    # 有区别时上面那条就不会是 PASS。工程数据和内部报告里一个字段都没少。
-    # 「mem / 测试工具」是内存压测程序的名字。客户不需要知道盘里带的是
-    # stressapptest 还是 stress-ng —— 那是内部实现（§2-1「盘里带了什么工具」），
-    # 而且这一格失败与否也不由它决定。metrics.jsonl 和内部报告里一个字段都没少。
-    #
-    # 显存那三格（1.9.0 新增）同一把尺子，但理由再深一层：
-    #   「显存重映射不可纠正行」讲的是**这台机器出厂以来**被永久屏蔽过几行显存，
-    #   和硬盘的通电时间/累计读写量是同一类 —— 它回答不了"这台机器合不合格"，
-    #   客户看到一个孤零零的 5 只会问"那是什么，严重吗"。
-    #   「显存 ECC 可纠正 / 不可纠正」则是那条结论的原始读数，
-    #   而结论那句话（"累计出现 3 次可纠正的显存 ECC 错误，已被硬件自动纠正"）
-    #   已经把数字连同它的含义一起说清楚了，表里再印一个裸数字就是同一个数
-    #   在一页上出现两遍（report-policy 二-10）。
-    #
-    # ⚠️ 藏的只是**这张表里的裸数字**：check_gpu_ecc / check_gpu_remap 两条判定
-    #    连同 WARN/FAIL 的全文照常出现在第二节，metrics.jsonl 和内部报告
-    #    一个字段都没少。**任何 WARN/FAIL 一条都不许藏**那条红线没有被碰。
-    # ⚠️ ECC 分项那四格（1.10.2 新增）和上面两格是同一把尺子：结论那句话里
-    #    已经写清了"其中显存颗粒（DRAM）不可纠正 N 次"，表里再印一遍裸数字
-    #    就是同一个数在一页上出现两遍。
-    #
-    # ⚠️⚠️ 「缓存历史可纠正 / 不可纠正」（1.10.3）**不在这张表里，是有意的**。
-    #    累计类读数默认归内部（和硬盘通电时间同一把尺子），但 SRAM 这一路
-    #    是例外：**DRAM 坏了有行重映射兜底，芯片内缓存没有任何替换机制** ——
-    #    它坏过就是坏过。所以它回答的是"这张卡本身有没有毛病"，
-    #    不是"这台机器过去经历了什么"。理由写在 conformance.sh 的
-    #    check_gpu_ecc_aggregate 顶上，别照着"累计一律归内部"把它挪回来。
-    #    （即便如此，裸数字仍然只在那条结论的句子里出现一次 ——
-    #      那条结论本身就带着数字和它的含义。）
     INTERNAL_ONLY_METRICS = {
         ("cpu", "失败压测项"), ("mem", "测试工具"),
         ("gpu", "显存ECC可纠正"), ("gpu", "显存ECC不可纠正"),
@@ -2700,26 +3272,9 @@ def build_html(data):
         ("gpu", "显存ECC分项-DRAM可纠正"), ("gpu", "显存ECC分项-DRAM不可纠正"),
         ("gpu", "缓存历史可纠正"), ("gpu", "缓存历史不可纠正"),
     }
-    # 逐卡的满载运行读数（1.9.0 新增）。这几个**不是**历史类数据，就是这一轮
-    # 测出来的 —— 藏它们的理由只有一条：`check_gpu_load` 那条结论已经把同样的
-    # 五个数**连同单位和上下文**写成了一句话
-    #     「GPU0 平均频率 2520MHz（最低 2490MHz），平均功耗 430W，
-    #       风扇最高 62%，距显卡自报的温度上限最少还有 8°C」
-    # 表里再印一遍就是同一个数在一页上出现两遍（report-policy 二-10）。
-    # 而且拆进表格之后单位就没了：一格「距温度上限最小余量 8」，客户既不知道
-    # 是 8 度还是 8%，也不知道 8 是多是少 —— 那句话里写着「还有 8°C」。
-    #
-    # 卡号是变的（gpu0 / gpu1 / …），所以按**键名**过滤，不按 (组, 键)。
-    #
-    # ⚠️ 1.9.3 把这个键从「距降频阈值最小余量」改名成「距温度上限最小余量」
-    #    （tlimit 归零的点是厂家标的最高工作温度，降频还要再高几度）。
-    #    **旧名字留着**：拿一份 1.9.2 的 run-dir 重新出报告时，这一格
-    #    还是要被挡在客户报告外面。
     INTERNAL_ONLY_GPU_LOAD_KEYS = {
         "满载最低频率MHz", "满载平均频率MHz", "满载平均功耗W",
         "峰值风扇转速%", "距温度上限最小余量", "距降频阈值最小余量",
-        # 同理：「N 次采样中有 M 次显卡自报正因过热降频」已经写在那句结论里，
-        # 表里再来一格裸的 "3/1240" 只会让人问这是什么。
         "热降频采样占比",
     }
 
@@ -2728,19 +3283,13 @@ def build_html(data):
         if (g, k) in INTERNAL_ONLY_METRICS:
             return True
         return bool(re.match(r"^gpu\d+$", str(g or ""))) and k in INTERNAL_ONLY_GPU_LOAD_KEYS
-    # 这几组在上面已经有各自的小节了，再进这张大表就是同一个数字印两遍。
-    # **这是"挪位置"，不是"藏"**：platform / conform 各有一张表，
-    # bench 的每个数字都写在对应那条结论的句子里。
-    #
-    # ⚠️ bench 只在那一节**真的画出来了**的时候才排除。整节没画时（没有任何
-    #    bench 判定、也没有逐盘带宽表）还硬排除的话，那几个指标就两头不落 ——
-    #    从报告里凭空消失。分组只该决定"印在哪一节"，不该决定"印不印"。
+
     OWN_SECTION_GROUPS = {"platform", "conform"} | ({"bench"} if bench_shown else set())
     shown_metrics = [m for m in data.metrics
                      if not _internal_only(m)
                      and m.get("group") not in OWN_SECTION_GROUPS]
     if shown_metrics:
-        A(SUB("其他实测指标"))
+        A(SUB("其他实测指标", "Additional Measured Metrics"))
         groups = OrderedDict()
         for m in shown_metrics:
             groups.setdefault(m.get("group"), []).append(m)
@@ -2748,69 +3297,78 @@ def build_html(data):
         for g, items in groups.items():
             for it in items:
                 rows.append(OrderedDict([
-                    ("分组", metric_group_cn(g)),
+                    ("分组", g if en else metric_group_cn(g)),
                     ("指标", metric_key_cn(it.get("key"))),
                     ("数值", it.get("value")),
                 ]))
-        A(table(rows))
+        A(table(rows, lang=lang))
 
-    # ================================================================
-    A(SEC("原始日志"))
-    A('<p class="sub">以下为支撑本报告结论的原始采集输出。</p>')
+    A(SEC("原始日志", "Raw Telemetry Logs"))
+    A('<p class="sub">%s</p>' % (
+        "Supporting raw hardware telemetry captured during this run."
+        if en else "以下为支撑本报告结论的原始采集输出。"
+    ))
 
-    # 这里不嵌 smartctl 的原始输出（raw/smart-pre|post/ 里完整保留）：
-    # 一块盘几百行属性，绝大部分和判定无关，嵌进来只会把报告撑成一堆看不懂的数字。
-    # 硬盘的结论看 1.4 表格和 SMART 复查那一项。
-    #
-    # 第三列是这一块归谁：
-    #   None    —— 任何范围都留（本轮真跑过什么，它就有什么内容）
-    #   "whole" —— 整机级的东西，只进全量报告和「仅导出信息」那一档
-    #   其余    —— 只进对应的那个专项（和全量）
-    # 一份硬盘测试单上不需要贴整台机器的 IPMI 传感器读数、网卡信息，
-    # 也不需要把整份 dmidecode（四十万字符）原样附上（用户 2026-08-11）。
-    for title, rel, only in [
-        ("主板与整机信息（BIOS 记录）", "dmidecode.txt", "whole"),
-        ("CPU 详细信息", "lscpu.txt", "cpu"),
-        ("内存条明细", "dmidecode-memory.txt", "mem"),
-        ("PCI 设备列表", "lspci.txt", "whole"),
-        ("块设备列表", "lsblk.txt", "disk"),
-        ("网卡信息", "nic-summary.txt", "whole"),
-        ("网卡连通性测试", "nic-test.txt", "whole"),
-        ("电源信息", "dmidecode-psu.txt", "whole"),
-        ("IPMI 传感器读数", "ipmi-sensors.txt", "whole"),
-        ("BMC 电源相关事件", "ipmi-sel-psu.txt", "whole"),
-        ("IPMI 事件日志（测前）", "ipmi-sel-pre.txt", "whole"),
-        ("IPMI 事件日志（测后）", "ipmi-sel-post.txt", "whole"),
-        ("阵列卡信息", "storcli-show.txt", "disk"),
-        ("GPU 详细信息", "gpu-smi-full.txt", "gpu"),
-        ("温度传感器（测后）", "sensors-post.txt", None),
-        ("CPU 压测日志", "stress/cpu-stress-ng.log", None),
-        ("内存压测日志", "stress/mem-stressapptest.log", None),
-        ("硬盘压测日志（随机）", "stress/fio-rand.log", None),
-        ("GPU 压测日志", "stress/gpu-burn.log", None),
-        ("显卡数据传输带宽测试", "bench/gpu-bandwidth.log", None),
-        ("显卡间互联带宽测试", "bench/gpu-p2p.log", None),
-        ("CPU 浮点算力测试", "bench/cpu-linpack.log", None),
-        ("内存带宽测试", "bench/mem-bandwidth.log", None),
-        ("内核日志中的硬件错误", "dmesg-errors.txt", None),
-        ("内核日志（压测期间新增）", "dmesg-delta.txt", None),
+    for title, title_en, rel, only in [
+        ("主板与整机信息（BIOS 记录）", "System & Motherboard (BIOS DMI)", "dmidecode.txt", "whole"),
+        ("CPU 详细信息", "CPU Details", "lscpu.txt", "cpu"),
+        ("内存条明细", "Memory Module Details", "dmidecode-memory.txt", "mem"),
+        ("PCI 设备列表", "PCI Device List", "lspci.txt", "whole"),
+        ("块设备列表", "Block Device List", "lsblk.txt", "disk"),
+        ("网卡信息", "Network Interfaces", "nic-summary.txt", "whole"),
+        ("网卡连通性测试", "Network Connectivity Test", "nic-test.txt", "whole"),
+        ("电源信息", "Power Supply Details", "dmidecode-psu.txt", "whole"),
+        ("IPMI 传感器读数", "BMC Sensor Readings", "ipmi-sensors.txt", "whole"),
+        ("BMC 电源相关事件", "BMC Power Events", "ipmi-sel-psu.txt", "whole"),
+        ("IPMI 事件日志（测前）", "BMC Event Log (Pre)", "ipmi-sel-pre.txt", "whole"),
+        ("IPMI 事件日志（测后）", "BMC Event Log (Post)", "ipmi-sel-post.txt", "whole"),
+        ("阵列卡信息", "RAID Controller Info", "storcli-show.txt", "disk"),
+        ("GPU 详细信息", "GPU Details", "gpu-smi-full.txt", "gpu"),
+        ("温度传感器（测后）", "Temperature Sensors (Post)", "sensors-post.txt", None),
+        ("CPU 压测日志", "CPU Stress Log", "stress/cpu-stress-ng.log", None),
+        ("内存压测日志", "Memory Stress Log", "stress/mem-stressapptest.log", None),
+        ("硬盘压测日志（随机）", "Disk Stress Log (Random)", "stress/fio-rand.log", None),
+        ("GPU 压测日志", "GPU Stress Log", "stress/gpu-burn.log", None),
+        ("显卡数据传输带宽测试", "GPU Host-Device Bandwidth", "bench/gpu-bandwidth.log", None),
+        ("显卡间互联带宽测试", "GPU Peer-to-Peer Bandwidth", "bench/gpu-p2p.log", None),
+        ("CPU 浮点算力测试", "CPU Compute Benchmark", "bench/cpu-linpack.log", None),
+        ("内存带宽测试", "Memory Bandwidth Benchmark", "bench/mem-bandwidth.log", None),
+        ("内核日志中的硬件错误", "Kernel Hardware Errors", "dmesg-errors.txt", None),
+        ("内核日志（压测期间新增）", "Kernel Log Delta", "dmesg-delta.txt", None),
     ]:
         if only is None or scope_all or only == scope:
-            A(raw_file_block(data, title, rel))
+            A(raw_file_block(data, title_en if en else title, rel))
 
+    open_src = meta.get("open_source_url") or "https://github.com/yiyezq162/KLBurn"
+    ver = E(meta.get("klburn_version") or "2.0.0")
+    attrib = (meta.get("internal_attribution_en") or meta.get("internal_attribution") or "") if en else (meta.get("internal_attribution") or "")
+    if not attrib and clean(meta.get("display_name")):
+        attrib = ("Built by %s" if en else "由 %s 构建") % clean(meta.get("display_name"))
     A("<footer>")
-    A("本报告自动生成，所有数据来自被测机器实测采集，未经人工修改。<br>")
-    # ⚠️ 这份 HTML 是**交付给客户**的，页脚绝不能出现 git commit hash、
-    # 源码版本、构建目录这类只有我们内部才用得上的东西。
-    # 版本可追溯性靠 meta.json 里的 git_commit —— 那个文件留在内部的工程目录里，
-    # 不随报告交付（0.3.0 出过"盘自称的版本和仓库对不上"的悬案，靠它定位）。
-    A("报告编号：%s" % E(os.path.basename(data.run_dir)))
-    A("</footer></div>")
+    if en:
+        A("Generated automatically from live hardware measurements without manual modification. Report ID: %s"
+          % E(os.path.basename(data.run_dir)))
+        right_txt = ("%s · Report Version %s" % (E(attrib), ver)) if attrib else ("Report Version %s" % ver)
+        A('<div class="footer-row"><span>Open Source: <code>%s</code></span><span>%s</span></div>'
+          % (E(open_src), right_txt))
+    else:
+        A("本报告自动生成，所有数据来自被测机器实测采集，未经人工修改。报告编号：%s"
+          % E(os.path.basename(data.run_dir)))
+        right_txt = ("%s · 报告版本 %s" % (E(attrib), ver)) if attrib else ("报告版本 %s" % ver)
+        A('<div class="footer-row"><span>项目开源地址：<code>%s</code></span><span>%s</span></div>'
+          % (E(open_src), right_txt))
+    A("</footer></div></div>")
+    A(embed_customer_json_script(customer_payload))
 
-    return ('<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">'
-            '<meta name="viewport" content="width=device-width,initial-scale=1">'
-            "<title>出厂测试报告 %s</title><style>%s</style></head><body>%s</body></html>"
-            % (html.escape(str(serial)), CSS, "".join(H)))
+    html_lang = "en" if en else "zh-CN"
+    doc_title = ("Factory Test Report %s" if en else "出厂测试报告 %s") % html.escape(str(serial))
+    doc = ('<!DOCTYPE html><html lang="%s"><head><meta charset="utf-8">'
+           '<meta name="viewport" content="width=device-width,initial-scale=1">'
+           "<title>%s</title><style>%s</style></head><body>%s</body></html>"
+           % (html_lang, doc_title, CSS, "".join(H)))
+    if return_customer:
+        return doc, customer_payload
+    return doc
 
 
 # ============================================================ main
@@ -2819,6 +3377,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--run-dir", required=True)
     ap.add_argument("--out", default=None)
+    ap.add_argument("--lang", default=None, choices=("zh", "en"))
     a = ap.parse_args()
 
     if not os.path.isdir(a.run_dir):
@@ -2827,9 +3386,10 @@ def main():
 
     data = Data(a.run_dir)
     out = a.out or os.path.join(a.run_dir, "report.html")
+    lang = normalize_lang(a.lang or data.meta.get("lang") or os.environ.get("KLBURN_REPORT_LANG") or "zh")
 
     try:
-        doc = build_html(data)
+        doc, customer_payload = build_html(data, lang=lang, return_customer=True)
     except Exception as e:  # 报告生成失败绝不能吞掉原始数据
         import traceback
         print("Report generator failed: %s" % e, file=sys.stderr)
@@ -2838,6 +3398,11 @@ def main():
 
     with open(out, "w", encoding="utf-8") as f:
         f.write(doc)
+
+    try:
+        write_customer_json(a.run_dir, customer_payload)
+    except OSError as e:
+        print("Warning: failed to write customer_report.json: %s" % e, file=sys.stderr)
 
     print("Report written: %s (%.1f KB)" % (out, os.path.getsize(out) / 1024.0))
     return 0

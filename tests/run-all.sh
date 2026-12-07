@@ -42,6 +42,7 @@ SUITES=(
   test-e2e-log-wait
   test-customize
   test-platform-upload
+  test-phase1
   test-tool-packaging
   test-public-metadata
   test-ci-scopes

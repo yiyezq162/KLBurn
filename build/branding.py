@@ -14,6 +14,11 @@ def load_brand(path):
     data = json.loads(Path(path).read_text(encoding="utf-8"))
     fields = {"schema", "display_name", "console_name", "report_title",
               "mem_report_title", "tagline", "custom", "logo", "logo_sha256"}
+    if isinstance(data, dict):
+        data.setdefault("open_source_url", "https://github.com/yiyezq162/KLBurn")
+        data.setdefault("internal_attribution_tpl", "由 {display_name} 构建")
+        data.setdefault("internal_attribution_tpl_en", "Built by {display_name}")
+    fields.update(("open_source_url", "internal_attribution_tpl", "internal_attribution_tpl_en"))
     if (not isinstance(data, dict) or set(data) != fields
             or type(data["schema"]) is not int or data["schema"] != 1
             or type(data["custom"]) is not bool):
@@ -26,6 +31,10 @@ def load_brand(path):
             raise ValueError("品牌字段不能包含控制字符：" + key)
         if key not in ("logo", "logo_sha256") and not value.strip():
             raise ValueError("品牌字段不能为空：" + key)
+    if (data["open_source_url"] != "https://github.com/yiyezq162/KLBurn"
+            or data["internal_attribution_tpl"] != "由 {display_name} 构建"
+            or data["internal_attribution_tpl_en"] != "Built by {display_name}"):
+        raise ValueError("开源地址或内部构建归属模板无效")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,39}", data["console_name"]):
         raise ValueError("控制台名称须为 1–40 位 ASCII 字母、数字、空格或 ._-，首位须字母或数字")
     if not re.fullmatch(r"[A-Za-z0-9 .,:()/_-]{1,70}", data["tagline"]):
@@ -63,6 +72,11 @@ def constants(data, edition):
     """All strings remain data, including quotes, $, backticks and HTML."""
     canonical = json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return {
+        "OPEN_SOURCE_URL": data["open_source_url"],
+        "INTERNAL_ATTRIBUTION_TPL": data["internal_attribution_tpl"],
+        "INTERNAL_ATTRIBUTION": data["internal_attribution_tpl"].replace("{display_name}", data["display_name"]) if data["custom"] else "",
+        "INTERNAL_ATTRIBUTION_TPL_EN": data["internal_attribution_tpl_en"],
+        "INTERNAL_ATTRIBUTION_EN": data["internal_attribution_tpl_en"].format(display_name=data["display_name"]) if data["custom"] else "",
         "COMPANY_NAME": data["display_name"] + ("（定制构建）" if data["custom"] else ""),
         "REPORT_TITLE": data["mem_report_title" if edition == "mem" else "report_title"],
         "PRODUCT_NAME": data["console_name"] + ("-MEM" if edition == "mem" else ""),
