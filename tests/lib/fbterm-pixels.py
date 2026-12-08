@@ -45,9 +45,35 @@ def check_frame(path, require_rule):
                 for dy in range(1, 8)
             ):
                 raise ValueError(f"VGA background block {color} at x={i//3%WIDTH} y={i//3//WIDTH}")
-    bottom = sum(pixel != background for pixel in PIXEL.iter_unpack(raster[-6*WIDTH:]))
-    if bottom:
-        raise ValueError(f"{bottom} non-background pixels in bottom two rows")
+    # fbterm paints a 142x44 grid of 9x18 cells (1278x792 px) on the 1280x800
+    # panel, leaving a uniform dark hardware margin at the right (2px) and the
+    # bottom (8px). The whole bottom edge is therefore NOT background slate, so
+    # the old "last two rows are pure background" test flagged every healthy
+    # frame. Check the bottom two rows of the active cell grid instead, then
+    # allow only dark margin pixels outside the grid and reject any bright glyph
+    # ink that leaked into that strip (a genuine bottom crop).
+    grid_w = WIDTH // CELL * CELL      # 142 * 9 = 1278
+    grid_h = HEIGHT // 18 * 18         # 44 * 18 = 792
+
+    def row_pixels(y):
+        start = y * WIDTH * PIXEL.size
+        return PIXEL.iter_unpack(raster[start:start + WIDTH * PIXEL.size])
+
+    inside = 0
+    for y in range(grid_h - 2, grid_h):
+        for x, pixel in enumerate(row_pixels(y)):
+            if x < grid_w and not near(pixel, background):
+                inside += 1
+    if inside:
+        raise ValueError(f"{inside} non-background pixels in bottom two grid rows")
+    leaked = 0
+    for y in range(grid_h, HEIGHT):
+        for pixel in row_pixels(y):
+            if max(pixel) <= 20 or near(pixel, background):
+                continue
+            leaked += 1
+    if leaked:
+        raise ValueError(f"{leaked} foreground pixels in bottom hardware margin")
 
     # Rules occupy many adjacent cells of the same ink. Test each such span
     # separately so the gutter in the two-column layout is never counted as a gap.
