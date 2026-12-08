@@ -573,9 +573,15 @@ check "去掉转义码之后和不上色时一字不差" "$BIG" \
       "$(brand_bar 80 'CONFIGURATION REVIEW' | strip_ansi)"
 panel_palette 0
 
-# 开机那张和各个页面用的必须是**同一套**大字 —— 两处各画各的，改一处就对不上了
-check "开机 banner 和页面标题共用同一套艺术字" "yes" \
-      "$(if declare -f banner | grep -q '_BRAND_ART'; then echo yes; else echo no; fi)"
+# 高屏也必须清除上一帧；菜单不能在倒计时前突然插入多行艺术字。
+boot="$(banner)"
+check "开机清屏后直接显示单行标题" yes \
+  "$([[ "$boot" == $'\033[H\033[J'*KLBurn* && "$boot" != *$'\n'* ]] && echo yes || echo no)"
+for menu in select_scope select_duration; do
+  rendered="$("$menu" <<< 1 2>/dev/null)"
+  check "$menu 高屏清屏且无艺术字" yes \
+    "$([[ "$rendered" == $'\033[H\033[J'* && "$rendered" != *"${_BRAND_ART[2]}"* ]] && echo yes || echo no)"
+done
 
 # 每一块整屏页面都要有它 —— 少一块，那一页就"掉牌子"了
 for f in cfg_panel dash_burn dash_disk select_duration select_scope; do
@@ -589,6 +595,36 @@ check "破坏性写确认那屏也要有" "1" \
 check "最终结论那屏也要有" "yes" \
       "$(grep -qE '^[[:space:]]*brand_bar "\$\(panel_width\)" "(TEST|INVENTORY) COMPLETE"' "$FT" \
          && echo yes || echo no)"
+
+# Render the real entry-point footer against a mixed run; replace only OS actions.
+fixture="$TMP/done"
+mkdir -p "$fixture"
+printf 'html' > "$fixture/report.html"
+jq -nc 'range(12) | {id:"collect_fwts",name:"接口检测",status:"WARN"},
+  {id:"collect_deep",name:"设备检测",status:"PASS"}' > "$fixture/results.jsonl"
+printf '%s\n' '{"share_url":"https://example.invalid/s/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}' > "$fixture/run_manifest.json"
+for entry in factory-test memtest; do
+  for language in en zh; do
+    end_screen="$(
+      export LC_ALL=C.UTF-8
+      COLS=80; ROWS=24; KLBURN_LANG="$language"; KLB_DISK_CJK=1
+      UI_ASCII=0; KLB_TUI_ASCII=0; DATA_OK=0
+      KLB_SCOPE=info; RUN_DIR="$fixture"; REPORT_HTML="$RUN_DIR/report.html"
+      scope_has_stress() { return 1; }
+      unmount_data_partition() { :; }
+      systemctl() { :; }
+      # shellcheck source=/dev/null
+      source <(sed -n '/^completion_frame=/,$p' "$LIB/../$entry.sh") <<< r
+    )"
+    check "$entry $language 收尾保留结论、报告与按键，隐藏内部 ID" yes \
+      "$([[ "$end_screen" == $'\033[H\033[J'* && "$end_screen" == *"PASS 12"* && "$end_screen" == *"WARN 12"* && "$end_screen" == *'example.invalid/s/'* && "$end_screen" == *'[t]'* && "$end_screen" != *collect_* ]] && echo yes || echo no)"
+    check "$entry $language 80x24 收尾屏最多占 22 行" yes "$(python3 -c '
+import re, sys, unicodedata
+lines = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", sys.stdin.read()).splitlines()
+print("yes" if len(lines) <= 22 and all(sum(1 + (unicodedata.east_asian_width(c) in ("W","F")) for c in line) <= 80 for line in lines) else "no")
+' <<< "$end_screen")"
+  done
+done
 
 # ---- 抬头三段不许重复（截图看出来的）----
 # 第一版把 label 同时当中间段和右边段用，屏幕上就成了
@@ -833,9 +869,11 @@ check "无显卡的机器不许冒出掉卡红字" "0" \
 assert_width "无显卡帧的框线部分" "$(box_only "$FRAME_NOGPU")" 80
 RUN_DIR="$TMP"
 
-# ---- 收尾那张逐项结果要上色（二十几行状态，黑白的话得逐行找 FAIL）----
-check "逐项结果列表按状态上色" "yes" \
-      "$(if grep -q 'jq -r --arg p "\$C_GRN"' "$FT"; then echo yes; else echo no; fi)"
+# 实际渲染已有 12 条 WARN 的夹具；后写的 FAIL 也必须优先显示。
+jq -nc '{id:"stress_gpu",name:"GPU",status:"FAIL"}' >> "$fixture/results.jsonl"
+issues="$(RUN_DIR="$fixture" REPORT_HTML="$fixture/report.html" completion_details full)"
+check "收尾真实 FAIL 红字、WARN 黄字，优先列出故障" yes \
+  "$([[ "$issues" == *"$C_RED  [FAIL] GPU"*"$C_YEL  [WARN]"* && "$issues" != *'[PASS]'* ]] && echo yes || echo no)"
 
 # 自检：断言到底有没有在计数。
 # core.sh 里也有一个 ok()，被测的 lib 一旦在断言助手**之后**被 source，

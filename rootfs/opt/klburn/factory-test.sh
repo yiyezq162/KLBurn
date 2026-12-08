@@ -724,101 +724,65 @@ run_state publish
 # 文本匹配依赖 jq -cn 的输出恰好没有空格（`"status":"FAIL"`），格式一变就永远
 # 匹配不上，而且不会有任何报错，表现是每台机器都显示绿色 PASS。
 # 报告生成器那边本来就是解析 JSON 判的，这里跟它走同一条路，两边不会打架。
-OVERALL="PASS"
-if jq -e -s 'any(.[]; .status == "FAIL")' "$RUN_DIR/results.jsonl" >/dev/null 2>&1; then
-  OVERALL="FAIL"
-fi
-
-# 一条判定都没有 != 全都通过。
-#
-# results.jsonl 为空 / 读不出来 / 解析不了（采集阶段就崩了、U 盘写满了、
-# 进程被收掉），上面那句 jq 会返回非零，OVERALL 就停在 PASS —— 一台什么都
-# 没测过的机器打出绿色大字，现场没有任何理由怀疑它。判不出来就得说判不出来。
-#
-# 报告生成器那边是同一条规矩，两边不会打架。
-if ! jq -e -s 'length > 0' "$RUN_DIR/results.jsonl" >/dev/null 2>&1; then
-  OVERALL="FAIL"
-  NO_RESULTS=1
-  warn "No test results were recorded - this run is INVALID."
-  warn "The machine was NOT evaluated. Re-test; do not ship on this report."
-fi
-
-# A successful inventory row is not evidence that the selected burn ran.
-case "$KLB_SCOPE" in
-  cpu|gpu|mem|disk)
-    if [[ "$OVERALL" == PASS ]] && ! jq -es --arg id "stress_$KLB_SCOPE" \
-        'any(.[]; .id == $id and (.status == "PASS" or .status == "WARN"))' "$RUN_DIR/results.jsonl" >/dev/null; then
-      OVERALL="INCOMPLETE"
-    fi
-    ;;
-esac
-
-if [[ "$OVERALL" == INCOMPLETE ]]; then
-  brand_bar "$(panel_width)" "INCOMPLETE"
-elif scope_has_stress; then
-  brand_bar "$(panel_width)" "TEST COMPLETE"
-else
-  brand_bar "$(panel_width)" "INVENTORY COMPLETE"
-fi
-# 第二个参数是本轮范围：**「仅导出报告」那一档绝不许打绿色 PASS 大字**，
-# 由 verdict_banner 就地换成中性的 INFO（见 lib/ui.sh 那段注释）。
-if [[ "$OVERALL" == INCOMPLETE ]]; then
-  if ui_is_cjk; then
-    printf '  %s未完成 · 本轮未做该部件老化测试%s\n' "$C_YEL" "$C_RST"
-  else
-    printf '  %sINCOMPLETE - selected component stress test did not run%s\n' "$C_YEL" "$C_RST"
+completion_frame="$(
+  BRAND_COMPACT=1
+  OVERALL="PASS"
+  if jq -e -s 'any(.[]; .status == "FAIL")' "$RUN_DIR/results.jsonl" >/dev/null 2>&1; then
+    OVERALL="FAIL"
   fi
-else
-  verdict_banner "$OVERALL" "$KLB_SCOPE"
-fi
 
-# 大字之后再说一次原因：这个 FAIL 说的是"这轮测试作废"，不是"这台机器坏了"。
-# 只在上面 warn 一次的话，出报告那几行一滚就看不见了，现场会照着 FAIL 去查硬件。
-if (( ${NO_RESULTS:-0} == 1 )); then
-  printf '  %sThis FAIL means the RUN is invalid, not that the hardware is bad.%s\n' \
-    "$C_YEL$C_BLD" "$C_RST"
-  printf '  %sNothing was evaluated. Check %s/klburn.log, then run the test again ([t]).%s\n' \
-    "$C_YEL" "$RUN_DIR" "$C_RST"
-fi
+  # 一条判定都没有 != 全都通过。
+  #
+  # results.jsonl 为空 / 读不出来 / 解析不了（采集阶段就崩了、U 盘写满了、
+  # 进程被收掉），上面那句 jq 会返回非零，OVERALL 就停在 PASS —— 一台什么都
+  # 没测过的机器打出绿色大字，现场没有任何理由怀疑它。判不出来就得说判不出来。
+  #
+  # 报告生成器那边是同一条规矩，两边不会打架。
+  if ! jq -e -s 'length > 0' "$RUN_DIR/results.jsonl" >/dev/null 2>&1; then
+    OVERALL="FAIL"
+    NO_RESULTS=1
+    warn "No test results were recorded - this run is INVALID." >/dev/null
+    warn "The machine was NOT evaluated. Re-test; do not ship on this report." >/dev/null
+  fi
 
-hr
-printf '  Serial      : %s\n' "$SERIAL"
-# 范围排在档位前面：这一屏经常被拍照发群里，"测了什么"比"测了多久"要紧得多。
-printf '  Scope       : %s\n' "$(scope_label "$KLB_SCOPE")"
-printf '  Profile     : %s (%s)\n' "$DURATION_PROFILE" "$(fmt_dur "$TEST_ELAPSED")"
-report_saved_line "$REPORT_HTML"
-if [[ "${DATA_OK:-0}" == "1" ]]; then
-  printf '  Storage     : %sUSB stick, folder  out\\  - safe to power off%s\n' "$C_GRN" "$C_RST"
-else
-  printf '  Storage     : %s/tmp ONLY - COPY IT OUT BEFORE POWER OFF%s\n' "$C_RED$C_BLD" "$C_RST"
-fi
-hr
-printf '\n'
-# 二十几行状态，黑白一片时要逐行读才找得到那条 FAIL。上色之后一眼就跳出来。
-# 颜色码交给 jq 拼进去（--arg 传进去的是 core.sh 那几个变量，
-# 不是 tty 的时候它们是空串，输出自动退回纯文本）。
-printf '  Per-item results:\n'
-jq -r --arg p "$C_GRN" --arg f "$C_RED$C_BLD" --arg w "$C_YEL" --arg s "$C_GRY" --arg r "$C_RST" \
-   '"    " + (if   .status == "PASS" then $p + "[PASS]" + $r
-              elif .status == "FAIL" then $f + "[FAIL]" + $r
-              elif .status == "SKIP" then $s + "[SKIP]" + $r
-              else                        $w + "[WARN]" + $r end) + " " + .id' \
-   "$RUN_DIR/results.jsonl" 2>/dev/null || true
-printf '\n'
+  # A successful inventory row is not evidence that the selected burn ran.
+  case "$KLB_SCOPE" in
+    cpu|gpu|mem|disk)
+      if [[ "$OVERALL" == PASS ]] && ! jq -es --arg id "stress_$KLB_SCOPE" \
+          'any(.[]; .id == $id and (.status == "PASS" or .status == "WARN"))' "$RUN_DIR/results.jsonl" >/dev/null; then
+        OVERALL="INCOMPLETE"
+      fi
+      ;;
+  esac
 
+  if [[ "$OVERALL" == INCOMPLETE ]]; then
+    brand_bar "$(panel_width)" "INCOMPLETE"
+  elif scope_has_stress; then
+    brand_bar "$(panel_width)" "TEST COMPLETE"
+  else
+    brand_bar "$(panel_width)" "INVENTORY COMPLETE"
+  fi
+  # 第二个参数是本轮范围：**「仅导出报告」那一档绝不许打绿色 PASS 大字**，
+  # 由 verdict_banner 就地换成中性的 INFO（见 lib/ui.sh 那段注释）。
+  if [[ "$OVERALL" == INCOMPLETE ]]; then
+    if ui_is_cjk; then
+      printf '  %s未完成 · 本轮未做该部件老化测试%s\n' "$C_YEL" "$C_RST"
+    else
+      printf '  %sINCOMPLETE - selected component stress test did not run%s\n' "$C_YEL" "$C_RST"
+    fi
+  else
+    verdict_banner "$OVERALL" "$KLB_SCOPE"
+  fi
+  # 大字之后仅展示摘要，完整逐项结果留在报告。
+  completion_details "$KLB_SCOPE"
+)"
 unmount_data_partition
 
-# ---------------------------------------------------------------- 收尾菜单
-hr
-printf '  %s[r]%s reboot    %s[p]%s power off    %s[s]%s shell (debug)    %s[t]%s run test again\n' \
-  "$C_BLD" "$C_RST" "$C_BLD" "$C_RST" "$C_BLD" "$C_RST" "$C_BLD" "$C_RST"
-# 清 BMC 事件日志。放在报告已经落盘之后，而且只手动触发 ——
-# SEL 是 verify_sel 的判定依据，自动清等于先把证据销毁。
-printf '  %s[c]%s clear BMC event log (SEL only - settings untouched)\n' "$C_BLD" "$C_RST"
-hr
 while :; do
-  printf '  Choice > '
-  read -r -n 1 key
+  screen_home
+  screen_end
+  printf '%s\n  %s\n  %s > ' "$completion_frame" "$(ui_t done_keys_full)" "$(ui_t done_choice)"
+  read -r -s -n 1 key
   printf '\n'
   case "$key" in
     r|R) systemctl reboot; exit 0 ;;
@@ -826,6 +790,6 @@ while :; do
     s|S) maintenance_shell ;;
     t|T) exec "$0" ;;
     c|C) bmc_clear_sel || true ;;
-    *)   printf '  Unknown option.\n' ;;
+    *)   : ;;
   esac
 done

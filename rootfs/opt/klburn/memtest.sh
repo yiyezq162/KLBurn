@@ -312,64 +312,37 @@ run_state publish
 #
 # 整机结论只看有没有 FAIL，而且**一条判定都没有不算通过** ——
 # 和整机盘同一条规矩，走 jq 解析 JSON，不做文本匹配（一号不变量）。
-OVERALL="PASS"
-if jq -e -s 'any(.[]; .status == "FAIL")' "$RUN_DIR/results.jsonl" >/dev/null 2>&1; then
-  OVERALL="FAIL"
-fi
-if ! jq -e -s 'length > 0' "$RUN_DIR/results.jsonl" >/dev/null 2>&1; then
-  OVERALL="FAIL"
-  NO_RESULTS=1
-  warn "No test results were recorded - this run is INVALID."
-fi
+completion_frame="$(
+  BRAND_COMPACT=1
+  OVERALL="PASS"
+  if jq -e -s 'any(.[]; .status == "FAIL")' "$RUN_DIR/results.jsonl" >/dev/null 2>&1; then
+    OVERALL="FAIL"
+  fi
+  if ! jq -e -s 'length > 0' "$RUN_DIR/results.jsonl" >/dev/null 2>&1; then
+    OVERALL="FAIL"
+    NO_RESULTS=1
+    warn "No test results were recorded - this run is INVALID." >/dev/null
+  fi
 
-brand_bar "$(panel_width)" "MEMORY TEST COMPLETE"
-# 第二个参数传 mem：这不是"仅导出报告"那一档，真压过，所以该出 PASS 大字。
-verdict_banner "$OVERALL" "mem"
-
-if (( ${NO_RESULTS:-0} == 1 || MEM_ABORT == 1 )); then
-  printf '  %sThis FAIL means the RUN is invalid, not that the memory is bad.%s\n' \
-    "$C_YEL$C_BLD" "$C_RST"
-fi
-
-hr
-printf '  Serial      : %s\n' "$SERIAL"
-printf '  Modules     : %s installed\n' "$(mem_dimm_count)"
-printf '  Burn-in     : %s\n' "$(fmt_dur "$TEST_ELAPSED")"
-printf '  Folder      : %s\n' "$(ascii_clean "$MACHINE_TAG")"
-report_saved_line "$REPORT_HTML"
-if [[ "${DATA_OK:-0}" == "1" ]]; then
-  printf '  Storage     : %sUSB stick, folder  out\\  - safe to power off%s\n' "$C_GRN" "$C_RST"
-else
-  printf '  Storage     : %s/tmp ONLY - COPY IT OUT BEFORE POWER OFF%s\n' "$C_RED$C_BLD" "$C_RST"
-fi
-hr
-printf '\n'
-printf '  Per-item results:\n'
-jq -r --arg p "$C_GRN" --arg f "$C_RED$C_BLD" --arg w "$C_YEL" --arg s "$C_GRY" --arg r "$C_RST" \
-   '"    " + (if   .status == "PASS" then $p + "[PASS]" + $r
-              elif .status == "FAIL" then $f + "[FAIL]" + $r
-              elif .status == "SKIP" then $s + "[SKIP]" + $r
-              else                        $w + "[WARN]" + $r end) + " " + .id' \
-   "$RUN_DIR/results.jsonl" 2>/dev/null || true
-printf '\n'
-
+  brand_bar "$(panel_width)" "MEMORY TEST COMPLETE"
+  # 第二个参数传 mem：这不是"仅导出报告"那一档，真压过，所以该出 PASS 大字。
+  verdict_banner "$OVERALL" "mem"
+  # 大字之后仅展示摘要，完整逐项结果留在报告。
+  completion_details mem
+)"
 unmount_data_partition
 
-# ---------------------------------------------------------------- 收尾菜单
-# 这张盘的典型用法是"一台接一台地插过去测"，所以 [t] 再测一次排在最前面说。
-hr
-printf '  %s[t]%s test again    %s[r]%s reboot    %s[p]%s power off    %s[s]%s shell (debug)\n' \
-  "$C_BLD" "$C_RST" "$C_BLD" "$C_RST" "$C_BLD" "$C_RST" "$C_BLD" "$C_RST"
-hr
 while :; do
-  printf '  Choice > '
-  read -r -n 1 key
+  screen_home
+  screen_end
+  printf '%s\n  %s\n  %s > ' "$completion_frame" "$(ui_t done_keys_mem)" "$(ui_t done_choice)"
+  read -r -s -n 1 key
   printf '\n'
   case "$key" in
     t|T) exec "$0" ;;
     r|R) systemctl reboot; exit 0 ;;
     p|P) systemctl poweroff; exit 0 ;;
-    s|S) printf '  Dropping to shell. Type "exit" to return.\n'; /bin/bash -i ;;
-    *)   printf '  Unknown option.\n' ;;
+    s|S) maintenance_shell ;;
+    *)   : ;;
   esac
 done

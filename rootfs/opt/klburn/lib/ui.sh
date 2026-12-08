@@ -43,22 +43,10 @@ section() {
 }
 
 banner() {
-  clear 2>/dev/null || true
-  local i
-  for i in "${!_BRAND_ART[@]}"; do
-    printf '%s%s%s\n' "$C_CYN$C_BLD" "${_BRAND_ART[i]}" "$C_RST"
-  done
-  printf '  %s%s   v%s%s\n' "$C_CYN" "$BRAND_TAGLINE" "${KLBURN_VERSION:-?}" "$C_RST"
-  local cn
-  cn="${COMPANY_NAME:-}"
-  if ui_is_cjk; then
-    [[ -n "$cn" ]] && printf '  %s\n' "$(ui_clean "$cn")"
-  else
-    local ascii
-    ascii="$(printf '%s' "$cn" | LC_ALL=C tr -cd '\40-\176')"
-    [[ -n "$ascii" && "$ascii" == "$cn" ]] && printf '  %s\n' "$cn"
-  fi
-  hr
+  local BRAND_COMPACT=1
+  screen_home
+  screen_end
+  brand_bar "$(panel_width)" "${COMPANY_NAME:-}"
 }
 
 # ---------------------------------------------------------------- 带倒计时的整行输入
@@ -129,9 +117,11 @@ _select_scope_cjk_rows() {
 # ---------------------------------------------------------------- 测试范围菜单
 # 结果写到全局 KLB_SCOPE（full / cpu / mem / gpu / disk / info）。
 select_scope() {
-  local chosen w
+  local chosen w BRAND_COMPACT=1
 
   while :; do
+    screen_home
+    screen_end
     w="$(panel_width)"
     brand_bar "$w" "$(ui_t hdr_select_scope)"
     section "$(ui_t sec_select_scope)"
@@ -139,12 +129,12 @@ select_scope() {
       _select_scope_cjk_rows
     else
       printf '   %s[0]%s  SHELL            root command line; exit returns to this menu\n'       "$C_CYN$C_BLD" "$C_RST"
-      printf '   %s[1]%s  FULL BURN-IN     everything below, run as one session  (default)\n' "$C_CYN$C_BLD" "$C_RST"
+      printf '   %s[1]%s  FULL BURN-IN     CPU, memory and GPU stress; passive disk checks (default)\n' "$C_CYN$C_BLD" "$C_RST"
       printf '   %s[2]%s  CPU ONLY         CPU stress + computation validation\n'             "$C_CYN$C_BLD" "$C_RST"
       printf '   %s[3]%s  MEMORY ONLY      memory stress + ECC re-check\n'                    "$C_CYN$C_BLD" "$C_RST"
       printf '   %s[4]%s  GPU ONLY         GPU stress + vendor diagnostics\n'                 "$C_CYN$C_BLD" "$C_RST"
       printf '   %s[5]%s  DISK ONLY        disk stress (still asks before writing)\n'         "$C_CYN$C_BLD" "$C_RST"
-      printf '   %s[6]%s  INVENTORY ONLY   collect + cross-check only, no burn-in at all\n'   "$C_CYN$C_BLD" "$C_RST"
+      printf '   %s[6]%s  INVENTORY ONLY   read-only hardware inventory; no active tests\n'   "$C_CYN$C_BLD" "$C_RST"
     fi
     printf '\n'
     printf '   %s%s%s\n' "$C_GRY" "$(ui_t scope_note_1)" "$C_RST"
@@ -165,7 +155,9 @@ select_scope() {
 # ---------------------------------------------------------------- 时长选择菜单
 # 结果写到全局 DURATION_PROFILE / DURATION_SECONDS
 select_duration() {
-  local chosen w
+  local chosen w BRAND_COMPACT=1
+  screen_home
+  screen_end
   w="$(panel_width)"
 
   brand_bar "$w" "$(ui_t hdr_select_duration)"
@@ -221,7 +213,6 @@ _select_duration_apply() {
 verdict_banner() {
   local verdict="$1" scope="${2:-${KLB_SCOPE:-full}}"
   [[ "$scope" == "info" && "$verdict" == "PASS" ]] && verdict="INFO"
-  printf '\n'
   case "$verdict" in
     INFO)
       printf '%s' "$C_CYN$C_BLD"
@@ -234,7 +225,7 @@ verdict_banner() {
      ##    ##   ### ##       ##    ##
   ######## ##    ## ##        ######
 EOF
-      printf '%s\n' "$C_RST"
+      printf '%s' "$C_RST"
       printf '  %s%s%s\n' "$C_YEL$C_BLD" "$(ui_t info_banner_1)" "$C_RST"
       printf '  %s%s%s\n' "$C_YEL" "$(ui_t info_banner_2)" "$C_RST"
       return 0
@@ -264,7 +255,81 @@ EOF
 EOF
       ;;
   esac
-  printf '%s\n' "$C_RST"
+  printf '%s' "$C_RST"
+}
+
+# Snapshot while the USB is still mounted. Display at most two attention items;
+# the report retains the complete detail. Paths and links must fit a 24-row VT.
+completion_details() {
+  local scope="$1" w usb="${DATA_OK:-0}"
+  w="$(panel_width)"
+  printf '  %s\n' "$(ui_scope_label "$scope")"
+  if (( ${NO_RESULTS:-0} || ${MEM_ABORT:-0} )); then
+    printf '  %s%s%s\n' "$C_YEL" "$(ui_t done_invalid)" "$C_RST"
+  fi
+  report_saved_line "$REPORT_HTML"
+  python3 - "$RUN_DIR" "$w" "$(ui_lang)" "$usb" "${BASH_SOURCE[0]%/*}/../report" "$C_RED" "$C_YEL" "$C_RST" <<'PYDONE'
+import json
+import re
+import sys
+import unicodedata
+from collections import Counter
+from pathlib import Path
+
+run, width, lang, usb, report, red, yellow, reset = sys.argv[1:]
+width = int(width)
+zh = lang == "zh"
+run = Path(run)
+sys.path.insert(0, report)
+from customer_export import map_check_component
+
+def fit(text):
+    out, used = [], 0
+    for ch in text:
+        if not ch.isprintable() or (not zh and not ch.isascii()):
+            continue
+        used += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+        if used > width:
+            break
+        out.append(ch)
+    return "".join(out)
+
+try:
+    rows = [json.loads(line) for line in (run / "results.jsonl").read_text().splitlines() if line.strip()]
+except (OSError, ValueError):
+    rows = []
+counts = Counter(row["status"] for row in rows)
+print("  " + "    ".join(f"{status} {counts[status]}" for status in ("PASS", "FAIL", "WARN", "SKIP")))
+folder = Path("out") / run.name if usb == "1" else run
+path_line = "  " + str(folder) + "/"
+print(path_line if fit(path_line) == path_line else fit("  " + str(folder.parent) + "/"))
+if usb != "1":
+    print("  临时存储：断电前请复制报告。" if zh else "  Temporary storage: copy reports before power-off.")
+try:
+    share = json.loads((run / "run_manifest.json").read_text()).get("share_url") or ""
+except (OSError, ValueError):
+    share = ""
+if re.fullmatch(r"https?://[!-~]+", share):
+    if len(share) <= 2 * width:
+        for pos in range(0, len(share), width):
+            print(share[pos:pos + width])
+    else:
+        print("  在线链接见 HTML 报告" if zh else "  Online link in HTML report")
+
+issues = [row for status in ("FAIL", "WARN") for row in rows if row["status"] == status]
+for row in issues[:2]:
+    name = row.get("name") or ""
+    if not name or name == row.get("id") or (not zh and not name.isascii()):
+        component = map_check_component(row.get("id"))
+        name = ({"system": "系统", "memory": "内存", "disk": "硬盘", "network": "网卡",
+                 "gpu": "显卡", "psu": "电源"}.get(component, component.upper()) + "检测"
+                if zh else component.upper() + " check")
+    color = red if row["status"] == "FAIL" else yellow
+    print(color + fit(f"  [{row['status']}] {name}") + reset)
+if len(issues) > 2:
+    extra = len(issues) - 2
+    print(f"  另有 {extra} 项，详见报告" if zh else f"  {extra} more in report")
+PYDONE
 }
 
 # ================================================================
@@ -355,7 +420,7 @@ str_put() {
 
 # ---------------------------------------------------------------- Cold-Cyan 调色板
 # 颜色只加在边框/样式层，绝不进未对齐内容串；PANEL_COLOR=0 时与 strip_ansi 完全一致。
-# Unicode 模式使用 ANSI 256-color SGR（38;5;...m，零背景色）；ASCII 模式回退标准 16 色。
+# Unicode 模式使用 与 ASCII 共用 fbterm 支持的标准 16 色。
 : "${PANEL_COLOR:=1}"
 _PANEL_COLOR_ACTIVE=0
 declare -A PC=()
@@ -373,47 +438,25 @@ panel_palette() {
   _PANEL_COLOR_ACTIVE=1
   PC[eol]=$'\033[K'
   PC[rst]="$C_RST"
-  if ui_is_unicode; then
-    PC[frame]=$'\033[38;5;38m'
-    PC[rule]=$'\033[38;5;30m'
-    PC[sep]=$'\033[38;5;238m'
-    PC[brand]=$'\033[1;38;5;51m'
-    PC[brandsub]=$'\033[38;5;45m'
-    PC[hdr]=$'\033[1;38;5;81m'
-    PC[th]=$'\033[38;5;244m'
-    PC[val]=$'\033[38;5;252m'
-    PC[bright]=$'\033[1;38;5;255m'
-    PC[ok]=$'\033[38;5;42m'
-    PC[warn]=$'\033[38;5;214m'
-    PC[bad]=$'\033[1;38;5;196m'
-    PC[dim]=$'\033[38;5;242m'
-    PC[bar_fill]=$'\033[38;5;45m'
-    PC[bar_empty]=$'\033[38;5;238m'
-    PC[spark]=$'\033[38;5;87m'
-    PC[sync_ok]=$'\033[38;5;44m'
-    PC[sync_busy]=$'\033[38;5;214m'
-    PC[sync_idle]=$'\033[38;5;243m'
-  else
-    PC[brand]="$C_CYN$C_BLD"
-    PC[brandsub]="$C_CYN"
-    PC[frame]="$C_CYN"
-    PC[rule]="$C_CYN"
-    PC[sep]="$C_GRY"
-    PC[hdr]="$C_BLD$C_CYN"
-    PC[th]="$C_GRY"
-    PC[val]=""
-    PC[bright]="$C_BLD"
-    PC[ok]="$C_GRN"
-    PC[warn]="$C_YEL"
-    PC[bad]="$C_RED$C_BLD"
-    PC[dim]="$C_GRY"
-    PC[bar_fill]="$C_CYN"
-    PC[bar_empty]="$C_GRY"
-    PC[spark]="$C_CYN"
-    PC[sync_ok]="$C_CYN"
-    PC[sync_busy]="$C_YEL"
-    PC[sync_idle]="$C_GRY"
-  fi
+  PC[brand]="$C_CYN$C_BLD"
+  PC[brandsub]="$C_CYN"
+  PC[frame]="$C_CYN"
+  PC[rule]="$C_CYN"
+  PC[sep]="$C_GRY"
+  PC[hdr]="$C_BLD$C_CYN"
+  PC[th]="$C_GRY"
+  PC[val]=""
+  PC[bright]="$C_BLD"
+  PC[ok]="$C_GRN"
+  PC[warn]="$C_YEL"
+  PC[bad]="$C_RED$C_BLD"
+  PC[dim]="$C_GRY"
+  PC[bar_fill]="$C_CYN"
+  PC[bar_empty]="$C_GRY"
+  PC[spark]="$C_CYN"
+  PC[sync_ok]="$C_CYN"
+  PC[sync_busy]="$C_YEL"
+  PC[sync_idle]="$C_GRY"
 }
 panel_palette "$PANEL_COLOR"
 
@@ -545,7 +588,7 @@ brand_bar() {
   local w="${1:-80}" right line tag i ver dot_state badge_txt="" badge_col=""
   right="$(ui_clean "${2:-}")"
   if ui_is_cjk; then
-    tag="$(ui_t brand_tagline)"
+    if [[ "$BRAND_TAGLINE" == "Memory-Only Test" ]]; then tag="内存专项测试"; else tag="$(ui_t brand_tagline)"; fi
   else
     tag="$(ascii_clean "${BRAND_TAGLINE}")"
   fi
@@ -841,7 +884,7 @@ dash_progress() {
 }
 
 # dash_telemetry_panel <宽> <telemetry.json路径> [右侧文字/档位] [已用秒] [总秒]
-# 纯函数渲染器：把 telemetry.json 渲染成 TRUE H2+ Open-Right Cold-Cyan 2-Column ANSI-256 驾驶舱
+# 纯函数渲染器：把 telemetry.json 渲染成 TRUE H2+ Open-Right Cold-Cyan 2-Column ANSI-16 驾驶舱
 # （忠实还原 H2+ 批准视觉规范：顶栏 + 4步阶段步进与━进度条 + >=100列双列 CPU|内存 与 供电|总线存储 +
 #  全宽 GPU BDF 遥测表 + 底部事件轨；zh 100% 纯中文 / en 100% 纯英文；仅 ASCII 模式启用纯 ASCII 回退）。
 # 绝不输出任何上传/内部报告/补传队列/Stage 2 字样；同步状态仅在 upload.enabled==true 时于顶栏隐蔽显示。
@@ -909,68 +952,38 @@ with open(TF, "r", encoding="utf-8", errors="replace") as f:
 if not isinstance(data, dict):
     sys.exit(1)
 
-# ---- ANSI Palette (256-color in Unicode mode, 16-color in ASCII fallback) ----
+# ---- fbterm / serial share the same ANSI palette ----
 if not COLOR:
     PAL = {}
     RST = ""
     EOL = ""
-elif UNICODE:
-    PAL = {
-        "rail":       "\033[38;5;39m",
-        "rail_bad":   "\033[1;38;5;196m",
-        "rail_warn":  "\033[38;5;214m",
-        "rail_dim":   "\033[38;5;238m",
-        "rule":       "\033[38;5;238m",
-        "sep":        "\033[38;5;237m",
-        "brand":      "\033[1;38;5;39m",
-        "hdr":        "\033[1;38;5;39m",
-        "bdf":        "\033[1;38;5;45m",
-        "th":         "\033[38;5;245m",
-        "label":      "\033[38;5;245m",
-        "val":        "\033[38;5;252m",
-        "bright":     "\033[1;38;5;255m",
-        "ok":         "\033[38;5;42m",
-        "ok_b":       "\033[1;38;5;42m",
-        "warn":       "\033[38;5;214m",
-        "bad":        "\033[1;38;5;196m",
-        "bad_inv":    "\033[1;38;5;255;48;5;160m",
-        "dim":        "\033[38;5;242m",
-        "bar_fill":   "\033[38;5;39m",
-        "bar_empty":  "\033[38;5;238m",
-        "spark":      "\033[38;5;39m",
-        "wave":       "\033[38;5;105m",
-        "sync_ok":    "\033[38;5;44m",
-        "sync_idle":  "\033[38;5;243m",
-    }
-    RST = "\033[0m"
-    EOL = "\033[K"
 else:
     PAL = {
         "rail":       "\033[1;36m",
         "rail_bad":   "\033[1;31m",
         "rail_warn":  "\033[1;33m",
-        "rail_dim":   "\033[0;37m",
-        "rule":       "\033[0;37m",
-        "sep":        "\033[0;37m",
+        "rail_dim":   "\033[37m",
+        "rule":       "\033[37m",
+        "sep":        "\033[37m",
         "brand":      "\033[1;36m",
         "hdr":        "\033[1;36m",
         "bdf":        "\033[1;36m",
-        "th":         "\033[0;37m",
-        "label":      "\033[0;37m",
+        "th":         "\033[37m",
+        "label":      "\033[37m",
         "val":        "",
         "bright":     "\033[1m",
         "ok":         "\033[1;32m",
         "ok_b":       "\033[1;32m",
         "warn":       "\033[1;33m",
         "bad":        "\033[1;31m",
-        "bad_inv":    "\033[1;31m",
-        "dim":        "\033[0;37m",
+        "bad_inv":    "\033[41;1;37m",
+        "dim":        "\033[37m",
         "bar_fill":   "\033[1;36m",
-        "bar_empty":  "\033[0;37m",
+        "bar_empty":  "\033[37m",
         "spark":      "\033[1;36m",
         "wave":       "\033[1;36m",
         "sync_ok":    "\033[1;36m",
-        "sync_idle":  "\033[0;37m",
+        "sync_idle":  "\033[37m",
     }
     RST = "\033[0m"
     EOL = "\033[K"
@@ -1484,6 +1497,16 @@ def build_cpu_panel(col_w):
     rows.append((lr_spans([(tr_lbl, "label"), (sp_str, "spark" if sp_str != "--" else "dim")], [(rng_s, "label")], inner_w), "rail"))
     return rows
 
+def memory_health(mem):
+    ce, ue = mem.get("edac_ce"), mem.get("edac_ue")
+    if int(ue or 0) > 0 or int(mem.get("serial_duplicates") or 0) > 0:
+        return "bad", "rail_bad", "发现异常" if ZH else "FAULT"
+    if int(ce or 0) > 0:
+        return "warn", "rail_warn", "存在告警" if ZH else "WARN"
+    if ce is None or ue is None:
+        return "dim", "rail", "巡检中" if ZH else "CHECKING"
+    return "ok", "rail", "0 错误" if ZH else "0 ERR"
+
 def build_mem_panel(col_w):
     inner_w = col_w - 1
     rows = []
@@ -1500,14 +1523,7 @@ def build_mem_panel(col_w):
     ce_s = f"+{int(ce)}" if ce is not None else "--"
     ue_s = f"+{int(ue)}" if ue is not None else "--"
 
-    mcol = "ok"
-    mrail = "rail"
-    if (ue is not None and int(ue) > 0) or dup_n > 0:
-        mcol = "bad"; mrail = "rail_bad"
-    elif ce is not None and int(ce) > 0:
-        mcol = "warn"; mrail = "rail_warn"
-    elif ce is None and ue is None:
-        mcol = "dim"
+    mcol, mrail, health = memory_health(mem)
 
     # Compute total installed GB from topology if available
     tot_gb = 0
@@ -1536,7 +1552,7 @@ def build_mem_panel(col_w):
         rows.append((lr_spans([(" 物理配置  ", "label"), (topo_desc, "bright")], [("规格一致 ", "ok")], inner_w), mrail))
         rows.append((lr_spans(
             [(" 压测覆盖  ", "label"), (cov_s, "bright"), (f" {MID} 已校验 ", "label"), (ver_s, "bright")],
-            [("0 错误 " if mcol == "ok" else ("存在告警 " if mcol == "warn" else "发现异常 "), mcol)],
+            [(health + " ", mcol)],
             inner_w,
         ), mrail))
         if dup_n > 0:
@@ -1547,7 +1563,7 @@ def build_mem_panel(col_w):
         rows.append((lr_spans([(" Topology  ", "label"), (topo_desc, "bright")], [("UNIFORM ", "ok")], inner_w), mrail))
         rows.append((lr_spans(
             [(" Coverage  ", "label"), (cov_s, "bright"), (f" {MID} Verified ", "label"), (ver_s, "bright")],
-            [("0 ERR " if mcol == "ok" else ("WARN " if mcol == "warn" else "FAULT "), mcol)],
+            [(health + " ", mcol)],
             inner_w,
         ), mrail))
         if dup_n > 0:
@@ -1578,21 +1594,23 @@ if cpus or mem is not None:
                 dup_n = int(mem.get("serial_duplicates") or 0)
                 ce_s = str(int(ce)) if ce is not None else "--"
                 ue_s = str(int(ue)) if ue is not None else "--"
-                mc = "bad" if ((ue is not None and int(ue) > 0) or dup_n > 0) else ("warn" if (ce is not None and int(ce) > 0) else "ok")
+                mc, mrail, health = memory_health(mem)
                 if ZH:
                     emit_row([
                         (" 内存 ", "hdr"), ("覆盖 ", "label"), (f"{cov_s} ", "bright"),
                         ("校验 ", "label"), (f"{ver_s} ", "bright"),
                         ("EDAC ", "label"), (f"可纠{ce_s}/不可纠{ue_s} ", mc),
                         (f"重复{dup_n}", "bad" if dup_n > 0 else "ok"),
-                    ], "rail_bad" if mc == "bad" else "rail")
+                        (" " + health, mc),
+                    ], mrail)
                 else:
                     emit_row([
                         (" MEM ", "hdr"), ("COV ", "label"), (f"{cov_s} ", "bright"),
                         ("VER ", "label"), (f"{ver_s} ", "bright"),
                         ("EDAC ", "label"), (f"CE{ce_s}/UE{ue_s} ", mc),
                         (f"DUP {dup_n}", "bad" if dup_n > 0 else "ok"),
-                    ], "rail_bad" if mc == "bad" else "rail")
+                        (" " + health, mc),
+                    ], mrail)
     if WIDE and not compact_v:
         emit_blank()
 

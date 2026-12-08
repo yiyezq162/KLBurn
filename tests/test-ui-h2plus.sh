@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# KLBurn 2.0.0 H2+ Open-Right Cold-Cyan 2-Column ANSI-256 Cockpit & i18n 回归测试
+# KLBurn 2.0.0 H2+ Open-Right Cold-Cyan 2-Column ANSI-16 Cockpit & i18n 回归测试
 #
 #   ./tests/test-ui-h2plus.sh
 #
@@ -212,7 +212,7 @@ check "ASCII 120列显示 PSU 分担与 SMART" "yes" \
   "$([[ "$ascii_120" == *"PS1 270W 51%"* && "$ascii_120" == *"sda 37C OK"* ]] && echo yes || echo no)"
 
 echo
-echo "=== 3. ANSI 256-Color SGR（冷青 + 翠绿 + 靛蓝功耗波 + 红底故障标，去色 == 无色版）==="
+echo "=== 3. ANSI 16-Color SGR（冷青 + 绿 + 红底故障标，去色 == 无色版）==="
 KLBURN_LANG=zh; KLB_DISK_CJK=1; UI_ASCII=0; KLB_TUI_ASCII=0
 panel_palette 1
 col_zh="$(dash_telemetry_panel 120 "$TMP/telemetry_burn.json" "STANDARD" 612 900)"
@@ -222,8 +222,12 @@ plain_zh="$(dash_telemetry_panel 120 "$TMP/telemetry_burn.json" "STANDARD" 612 9
 plain_fail="$(dash_telemetry_panel 120 "$TMP/telemetry_gpu_fail.json" "QUICK" 180 600)"
 check "zh 120列上色去转义 == 不上色" "$plain_zh" "$(printf '%s' "$col_zh" | strip_ansi)"
 check "zh GPU 故障帧上色去转义 == 不上色" "$plain_fail" "$(printf '%s' "$col_fail" | strip_ansi)"
-check "Unicode 模式使用 ANSI-256 冷青(39) / 翠绿(42) / 靛蓝波形(105) / 暗灰(238)" "yes" \
-  "$([[ "$col_zh" == *"38;5;39m"* && "$col_zh" == *"38;5;42m"* && "$col_zh" == *"38;5;105m"* && "$col_zh" == *"38;5;238m"* ]] && echo yes || echo no)"
+check "Unicode 帧使用标准青、绿与灰" "yes" \
+  "$([[ "$col_zh" == *$'\033[1;36m'* && "$col_zh" == *$'\033[1;32m'* && "$col_zh" == *$'\033[37m'* ]] && echo yes || echo no)"
+# grep status 1 means a complete search with zero matches; 2 is an error.
+color_scan_rc=0
+grep -rEn '(38|48);(5|2);' "$ROOT/rootfs/opt/klburn" || color_scan_rc=$?
+check "盘内所有脚本与资源均无扩展色 SGR" 1 "$color_scan_rc"
 check "正常帧零背景色" "0" "$(python3 -c '
 import re, sys
 s = sys.stdin.read()
@@ -241,10 +245,26 @@ for m in re.finditer(r"\x1b\[([0-9;]*)m", s):
         i += 1
 print(bad)
 ' <<< "$col_zh")"
-check "GPU GSP 故障帧带红底反显故障标（48;5;160m）与 故障: GSP" "yes" \
-  "$([[ "$col_fail" == *"48;5;160m"* && "$plain_fail" == *"故障: GSP"* ]] && echo yes || echo no)"
+check "GPU GSP 故障帧带红底反显故障标（41;1;37m）与 故障: GSP" "yes" \
+  "$([[ "$col_fail" == *"41;1;37m"* && "$plain_fail" == *"故障: GSP"* ]] && echo yes || echo no)"
 
 echo
+for lang in zh en; do
+  KLBURN_LANG="$lang"
+  for sample in 'null null 巡检中 CHECKING' '0 null 巡检中 CHECKING' '0 0 0_错误 0_ERR' '2 0 存在告警 WARN' 'null 2 发现异常 FAULT'; do
+    read -r ce ue zh en <<< "$sample"
+    jq --argjson ce "$ce" --argjson ue "$ue" '.mem.edac_ce=$ce | .mem.edac_ue=$ue' \
+      "$TMP/telemetry_burn.json" > "$TMP/memory.json"
+    for width in 80 120; do
+      expected="$en"; [[ "$lang" == zh ]] && expected="$zh"
+      expected="${expected//_/ }"
+      frame="$(dash_telemetry_panel "$width" "$TMP/memory.json" STANDARD 612 900)"
+      check "$lang ${width}列 EDAC($ce,$ue) 显示 $expected" yes \
+        "$([[ "$frame" == *"$expected"* ]] && echo yes || echo no)"
+    done
+  done
+done
+
 echo "=== 4. 顶栏隐蔽同步状态（仅内部构建 upload.enabled=true 时显示）==="
 KLBURN_LANG=en; KLB_DISK_CJK=0; UI_ASCII=1; KLB_TUI_ASCII=1; panel_palette 0
 KLBURN_TELEMETRY_FILE="$TMP/nonexistent.json"
@@ -386,10 +406,10 @@ check "8 卡全量帧完整装入 120x34（行数 <= 34）" "yes" "$( (( f8_line
 check "8 卡全量帧每行显示宽度恰好 120 列" "0" "$(check_disp_width 120 "$f8_plain")"
 check "8 卡全部列出：7 张 ● 就绪 + 1 张 故障: GSP 异常" "yes" \
   "$( [[ "$(printf '%s\n' "$f8_plain" | grep -c '● 就绪' || true)" == "7" && "$(printf '%s\n' "$f8_plain" | grep -c '故障: GSP 异常' || true)" == "1" ]] && echo yes || echo no )"
-check "单卡故障时阶段条与进度条保持冷静冷青（零 38;5;196m 红字污染）" "0" \
-  "$(printf '%s\n' "$f8_col" | grep -E '02 满载烤机|68%' | grep -c '38;5;196m' || true)"
+check "单卡故障时阶段条与进度条保持冷静冷青（零 1;31m 红字污染）" "0" \
+  "$(printf '%s\n' "$f8_col" | grep -E '02 满载烤机|68%' | grep -c '1;31m' || true)"
 check "单卡故障时仅故障卡那一行使用红左轨/红底标，其余 7 张健康卡行零红字" "0" \
-  "$(printf '%s\n' "$f8_col" | grep '● 就绪' | grep -cE '38;5;196m|48;5;160m' || true)"
+  "$(printf '%s\n' "$f8_col" | grep '● 就绪' | grep -cE '1;31m|41;1;37m' || true)"
 check "单卡故障时 CPU / 内存 / 供电与散热 / 总线与存储全部冷静可见" "yes" \
   "$( [[ "$f8_plain" == *"CPU · 双路处理器"* && "$f8_plain" == *"内存 · 系统内存"* && "$f8_plain" == *"供电与散热"* && "$f8_plain" == *"总线 / 存储 / 校验"* ]] && echo yes || echo no )"
 
@@ -622,8 +642,8 @@ df_zh_col="$(dash_telemetry_panel 120 "$TMP/telemetry_mixed_disk_fail.json" "STA
 df_zh="$(printf '%s' "$df_zh_col" | strip_ansi)"
 check "zh 120列 故障盘显式点名 6 盘 1 故障(sda) 34-40°C 且右侧标 异常" "yes" \
   "$([[ "$df_zh" == *"6 盘 1 故障(sda) 34-40°C"* && "$df_zh" == *"异常"* ]] && echo yes || echo no)"
-check "zh 120列 故障盘行使用红字高亮（38;5;196m）" "1" \
-  "$(printf '%s\n' "$df_zh_col" | grep '6 盘 1 故障(sda)' | grep -c '38;5;196m' || true)"
+check "zh 120列 故障盘行使用红字高亮（1;31m）" "1" \
+  "$(printf '%s\n' "$df_zh_col" | grep '6 盘 1 故障(sda)' | grep -c '1;31m' || true)"
 check "zh 120列 故障盘帧每行显示宽度恰好 120 列" "0" "$(check_disp_width 120 "$df_zh")"
 
 KLBURN_LANG=en; KLB_DISK_CJK=1; UI_ASCII=0; KLB_TUI_ASCII=0; panel_palette 0

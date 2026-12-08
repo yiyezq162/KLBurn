@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# KLBurn 2.0.0 console i18n helper (zh / en on H2+ Unicode ANSI-256 + clean ASCII fallback).
+# KLBurn 2.0.0 console i18n helper (zh / en on H2+ Unicode ANSI-16 + clean ASCII fallback).
 # Pure data & string lookup; never touches hardware or emits ANSI escape sequences.
 
 # ASCII fallback mode:
 #   - UI_ASCII=1 or KLB_TUI_ASCII=1 -> forced clean ASCII fallback (pure 0x20-0x7E, English)
-#   - UI_ASCII=0 or KLB_TUI_ASCII=0 -> forced H2+ Unicode ANSI-256 cockpit (supports zh or en)
+#   - UI_ASCII=0 or KLB_TUI_ASCII=0 -> forced H2+ Unicode ANSI-16 cockpit (supports zh or en)
 #   - unset                         -> Unicode when KLB_DISK_CJK=1 (fbterm/UTF-8), ASCII when KLB_DISK_CJK=0
 ui_is_ascii() {
   if [[ "${UI_ASCII:-}" == "1" || "${KLB_TUI_ASCII:-}" == "1" ]]; then
@@ -107,8 +107,8 @@ ui_t() {
       scope_5_title)        printf '硬盘专项' ;;
       scope_5_desc)         printf '硬盘读写测试（写入前仍须双道确认）' ;;
       scope_6_title)        printf '仅导出信息' ;;
-      scope_6_desc)         printf '仅采集硬件与配置核对，不做老化压测' ;;
-      scope_note_1)         printf '模式 1-6 均包含硬件清单采集、配置核对与网卡检测。' ;;
+      scope_6_desc)         printf '只读硬件清单与配置核对' ;;
+      scope_note_1)         printf '[6] 仅读取硬件信息，跳过网卡自检、网络探测及压力测试。' ;;
       scope_note_2)         printf '范围之外的部件不会测试也不参与判定，报告与目录名会标明范围。' ;;
       scope_prompt)         printf '按 0-6 选择，回车确认；超时自动选全量' ;;
       dur_1_title)          printf '快速' ;;
@@ -134,6 +134,10 @@ ui_t() {
       shell_hint_2)         printf '手动命令可能覆写硬盘；内存系统改动重启后失效。' ;;
       info_banner_1)        printf '仅硬件信息采集 — 本轮未进行任何老化压力测试。' ;;
       info_banner_2)        printf '这不是合格结论；需验证硬件可靠性请重选测试范围。' ;;
+      done_invalid)         printf '本轮无效，请重新测试。' ;;
+      done_keys_full)       printf '[r] 重启  [p] 关机  [s] 维护  [t] 重测  [c] 清除 BMC 事件日志' ;;
+      done_keys_mem)        printf '[t] 重测  [r] 重启  [p] 关机  [s] 维护' ;;
+      done_choice)          printf '选择' ;;
       cfg_prompt)           printf '请核对上方配置，按任意键继续' ;;
       cfg_scope_prefix)     printf '范围：' ;;
       gpu_lost_msg)         printf '显卡无响应 — 设备已从总线掉线（详见检测报告）' ;;
@@ -161,7 +165,7 @@ ui_t() {
       scope_0_title)        printf 'SHELL' ;;
       scope_0_desc)         printf 'root command line; exit returns to this menu' ;;
       scope_1_title)        printf 'FULL BURN-IN' ;;
-      scope_1_desc)         printf 'everything below, run as one session  (default)' ;;
+      scope_1_desc)         printf 'CPU, memory and GPU stress; passive disk checks (default)' ;;
       scope_2_title)        printf 'CPU ONLY' ;;
       scope_2_desc)         printf 'CPU stress + computation validation' ;;
       scope_3_title)        printf 'MEMORY ONLY' ;;
@@ -171,8 +175,8 @@ ui_t() {
       scope_5_title)        printf 'DISK ONLY' ;;
       scope_5_desc)         printf 'disk stress (still asks before writing)' ;;
       scope_6_title)        printf 'INVENTORY ONLY' ;;
-      scope_6_desc)         printf 'collect + cross-check only, no burn-in at all' ;;
-      scope_note_1)         printf 'Modes 1-6 include inventory, configuration cross-checks and NIC tests.' ;;
+      scope_6_desc)         printf 'read-only hardware inventory; no active tests' ;;
+      scope_note_1)         printf '[6] skips NIC self-tests, network probes and all stress tests.' ;;
       scope_note_2)         printf 'Parts outside the chosen scope are NOT tested and NOT judged - the report says so.' ;;
       scope_prompt)         printf 'Press 0-6 to choose, ENTER to accept.  Auto-select FULL BURN-IN' ;;
       dur_1_title)          printf 'QUICK' ;;
@@ -198,6 +202,10 @@ ui_t() {
       shell_hint_2)         printf 'Manual commands can overwrite disks. Live-system changes are temporary.' ;;
       info_banner_1)        printf 'Inventory only - NOTHING was stress-tested on this run.' ;;
       info_banner_2)        printf 'This is NOT a pass. Re-run with a test scope to judge the hardware.' ;;
+      done_invalid)         printf 'Invalid run. Repeat the test.' ;;
+      done_keys_full)       printf '[r] Reboot  [p] Power off  [s] Shell  [t] Retest  [c] Clear BMC event log' ;;
+      done_keys_mem)        printf '[t] Retest  [r] Reboot  [p] Power off  [s] Shell' ;;
+      done_choice)          printf 'Choice' ;;
       cfg_prompt)           printf 'Review the configuration above.  Press any key to continue.' ;;
       cfg_scope_prefix)     printf 'SCOPE: ' ;;
       gpu_lost_msg)         printf '*** NO RESPONSE - card lost from the bus (see report) ***' ;;
