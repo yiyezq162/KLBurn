@@ -64,6 +64,10 @@ KEEP=0
 NET=0
 WORKDIR=""
 FIRMWARE="bios"
+# The standard VGA guest boots the Chinese fbterm build. For a separately
+# built English ISO or a serial-only guest, select the expected console.
+EXPECT_CONSOLE=fbterm
+[[ "${KLBURN_LANG:-zh}" == en ]] && EXPECT_CONSOLE=ascii
 NO_DATA=0
 DISK_STRESS=0
 # 硬盘专测那一轮，确认屏有没有被我们**故意拒掉**（1.10.1）。
@@ -82,6 +86,7 @@ usage() {
                        full =完整跑一遍 QUICK 档（~20 分钟）
   --firmware bios|uefi bios=SeaBIOS（默认）；uefi=OVMF。真服务器基本都是 UEFI，
                        两条引导路径都得验
+  --console fbterm|ascii  被测盘的控制台；英文或串口盘用 ascii，只留图，不做 fbterm 像素断言
   --no-data-partition  把第 4 个分区格成 ext4 而不是 exFAT，模拟"U 盘上没有
                        可用数据分区"。验的是：报告不会被写到不该写的地方、
                        而且流程照常跑完不卡死（现场应看到黄色大框警告）
@@ -113,6 +118,7 @@ while (( $# )); do
     --net)         NET=1;      shift ;;
     --keep)        KEEP=1;     shift ;;
     --firmware)    FIRMWARE="$2"; shift 2 ;;
+    --console)     EXPECT_CONSOLE="$2"; shift 2 ;;
     --no-data-partition) NO_DATA=1; shift ;;
     --disk-stress) DISK_STRESS=1; shift ;;
     --scope)       SCOPE="$2";  shift 2 ;;
@@ -124,6 +130,8 @@ while (( $# )); do
     *) printf '未知参数: %s\n' "$1"; usage; exit 2 ;;
   esac
 done
+
+[[ "$EXPECT_CONSOLE" == fbterm || "$EXPECT_CONSOLE" == ascii ]] || { echo "未知控制台：$EXPECT_CONSOLE" >&2; exit 2; }
 
 [[ "$MEM_MB" =~ ^[0-9]+$ ]] && (( MEM_MB >= 2048 )) \
   || { printf 'QEMU 内存必须为不小于 2048 的整数 MB\n' >&2; exit 2; }
@@ -484,7 +492,27 @@ mon() {
   sleep 0.2
 }
 
-shot() { mon "screendump $WORK/shot-$1.ppm"; }
+shot() {
+  local name="$1" frame="$WORK/shot-$1.ppm" result attempt
+  case "$EXPECT_CONSOLE/$name" in
+    fbterm/duration-menu|fbterm/config-review|fbterm/burn-in|fbterm/burn-done|fbterm/mem-complete|fbterm/disk-confirm-*) ;;
+    *) mon "screendump $frame"; return ;;
+  esac
+  # Disk log anchors can land before the renderer finishes drawing. Capture a
+  # fresh frame on each retry; never accept a stale PPM in the work directory.
+  for attempt in {1..8}; do
+    mon "screendump $frame.$attempt"
+    if result="$(python3 tests/lib/fbterm-pixels.py --require-rule "$frame.$attempt" 2>&1)"; then
+      mv "$frame.$attempt" "$frame"
+      ok "$name fbterm：$result"
+      return
+    fi
+    [[ ! -f "$frame.$attempt" ]] || mv "$frame.$attempt" "$frame"
+    kill -0 "$QEMU_PID" 2>/dev/null || break
+    sleep 1
+  done
+  bad "$name fbterm：$result"
+}
 
 # ---------------------------------------------------------------- 等一行日志出现
 # wait_for_log <日志里的字串> <最多等几秒> [人话标签]
@@ -569,7 +597,8 @@ else
   mon "sendkey $SCOPE_KEY"
   info "范围菜单已按 [$SCOPE_KEY]（$SCOPE）"
 
-  wait_for_log "Report      :" 300 "KLBurn 起来了（时长菜单马上出来）" || true
+  report_ready=0
+  if wait_for_log "Report      :" 300 "KLBurn 起来了（时长菜单马上出来）"; then report_ready=1; fi
 
   # 先核实本轮范围和候选盘，再向 QEMU 专用空白盘的确认屏发送按键。
   if [[ "$SCOPE" == disk ]] && (( SPARE_N > 0 )); then
@@ -610,6 +639,7 @@ else
   #     这两条都是看截图逮到的，断言全绿。
   if [[ "$SCOPE" != info ]] && (( ! DISK_SCOPE_DECLINED_EXPECTED )); then
     sleep 2
+    (( report_ready == 0 )) || shot "duration-menu"
     mon "sendkey 1"
     wait_for_log "$AFTER_DURATION" 90 "选档已生效、开始采集" || true
   fi
@@ -656,7 +686,7 @@ else
     shot "burn-in"
   else
     info "这一轮没等到压测开跑（范围 $SCOPE 在这台机器上可能压根没有可压的部件）"
-    shot "burn-in"
+    shot "burn-unavailable"
   fi
 
   # QUICK 10 分钟 + 采集/复查/出报告的余量。用锚点等而不是死等 900 秒。
@@ -721,10 +751,11 @@ else
   info "等压测跑完 + 出报告（上限 ${REPORT_WAIT}s）"
   if wait_for_log "Checksums:" "$REPORT_WAIT" "报告和校验清单已落盘"; then
     sleep 3          # 让逐项结果那二十几行打完
+    shot "burn-done"
   else
     info "没等到收尾那一行，还是截一张，现场看它卡在哪"
+    shot "completion-timeout"
   fi
-  shot "burn-done"
 
   # 收尾菜单：p = 关机。反复按到它真的退出为止。
   info "发关机键"

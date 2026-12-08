@@ -415,6 +415,10 @@ root = Path(sys.argv[1]).resolve()
 family = "Noto Sans Mono CJK SC"
 env = dict(os.environ, FONTCONFIG_SYSROOT=str(root), FONTCONFIG_FILE="/etc/fonts/fonts.conf",
            FONTCONFIG_PATH=str(root / "etc/fonts"))
+latin = subprocess.check_output(["fc-match", "-f", "%{family[0]}", "DejaVu Sans Mono"],
+                               text=True, env=env)
+if latin != "DejaVu Sans Mono":
+    sys.exit("缺少 fbterm 主字体 DejaVu Sans Mono，实际匹配 " + latin)
 face, path, index = subprocess.check_output(
     ["fc-match", "-f", "%{family[0]}\\n%{file}\\n%{index}", family],
     text=True, env=env).splitlines()
@@ -435,7 +439,7 @@ with TTFont(file, fontNumber=int(index), lazy=True) as font:
         sys.exit("中文与 ASCII 字形的实际前进宽度不满足 2:1")
 PY
 then
-  ok "Noto Sans Mono CJK SC 实际字形宽度为 2:1"
+  ok "DejaVu Sans Mono 主字体匹配，Noto Sans Mono CJK SC 实际字形宽度为 2:1"
 else
   bad "目标字体匹配或字形宽度对账失败"
 fi

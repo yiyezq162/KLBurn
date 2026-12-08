@@ -69,11 +69,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
-banner
-info "KLBurn MEMORY EDITION v${KLBURN_VERSION:-?} (git ${GIT_COMMIT:-unknown})  built ${BUILD_DATE:-?}"
-info "Kernel: $(uname -r)"
-printf '  %sMemory-only test. No menus - the test starts by itself.%s\n' "$C_CYN" "$C_RST"
-printf '  %sNothing is written to any hard disk.%s\n' "$C_CYN" "$C_RST"
+banner mem
+_log_raw "[$(ts)] INFO  KLBurn MEMORY EDITION v${KLBURN_VERSION:-?} (git ${GIT_COMMIT:-unknown})  built ${BUILD_DATE:-?}"
+_log_raw "[$(ts)] INFO  Kernel: $(uname -r)"
 
 # 压测时长：构建时钉进 klburn.conf，现场不问。
 : "${MEM_BURN_SECONDS:=150}"
@@ -335,7 +333,8 @@ unmount_data_partition
 while :; do
   screen_home
   screen_end
-  printf '%s\n  %s\n  %s > ' "$completion_frame" "$(ui_t done_keys_mem)" "$(ui_t done_choice)"
+  printf '%s\n' "$completion_frame"
+  completion_footer mem
   read -r -s -n 1 key
   printf '\n'
   case "$key" in

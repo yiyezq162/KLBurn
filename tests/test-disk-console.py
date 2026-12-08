@@ -31,7 +31,11 @@ class DiskConsoleTests(unittest.TestCase):
             with self.subTest(terminal_rc=terminal_rc):
                 result = run(f'''
 timeout() {{
-  python3 -c 'import fcntl,os; fcntl.fcntl(0,fcntl.F_SETFL,fcntl.fcntl(0,fcntl.F_GETFL)|os.O_NONBLOCK)'
+  python3 -c 'import fcntl,os
+flags = fcntl.fcntl(0, fcntl.F_GETFL)
+if flags & os.O_ACCMODE == os.O_RDWR:
+    print("framebuffer stdin writable")
+fcntl.fcntl(0, fcntl.F_SETFL, flags | os.O_NONBLOCK)'
   return {terminal_rc}
 }}
 setterm() {{ :; }}
@@ -39,6 +43,7 @@ disk_confirm_console 2 || true
 python3 -c 'import fcntl,os; assert not fcntl.fcntl(0,fcntl.F_GETFL)&os.O_NONBLOCK'
 ''')
                 self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("framebuffer stdin writable", result.stdout)
 
     def test_both_languages_and_early_write_warning(self):
         result = run('KLB_DISK_CJK=1; confirm_disk_write 2', 'y\nyes\n')

@@ -84,6 +84,7 @@ verify_tools() {
   # 平台私有构建把本轮日志走 HTTPS 传回平台，没有根证书就一次都连不上。
   [[ -s /etc/ssl/certs/ca-certificates.crt ]] || missing+=(ca-certificates.crt)
   command -v fbterm >/dev/null || missing+=(fbterm)
+  [[ "$(fc-match -f '%{family[0]}' 'DejaVu Sans Mono')" == 'DejaVu Sans Mono' ]] || missing+=(fonts-dejavu-core)
   [[ "$(fc-match -f '%{family}' 'Noto Sans Mono CJK SC')" == *'Noto Sans Mono CJK SC'* ]] || missing+=(fonts-noto-cjk)
   if ((${#missing[@]})); then
     fail "$when：以下工具不存在: ${missing[*]}"

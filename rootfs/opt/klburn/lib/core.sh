@@ -974,6 +974,12 @@ report_saved_line() {
   fi
 }
 
+# FbTerm 1.7 sets TERM=linux; mark only the child it starts on its own PTY.
+# DejaVu supplies Latin and box drawing, Noto supplies double-cell Chinese.
+KLB_FBTERM_CMD=(fbterm '--font-names=DejaVu Sans Mono,Noto Sans Mono CJK SC'
+  --font-size=15 --font-width=9 --font-height=18 --color-background=0
+  -- /usr/bin/env TERM=fbterm KLBURN_FBTERM=1)
+
 run_console() {
   local entry="$1" terminal marker requested="${KLBURN_LANG:-en}" active=""
   if [[ -n "${KLB_FB_MARKER:-}" ]]; then
@@ -988,8 +994,10 @@ run_console() {
   terminal="$(tty)"
   [[ "$terminal" =~ ^/dev/tty[0-9]+$ ]] && command -v fbterm >/dev/null || return 0
   marker="$(mktemp -d /tmp/klburn-vt.XXXXXX)" || return 0
-  KLB_FB_MARKER="$marker/started" LC_ALL=C.UTF-8 fbterm --font-names='Noto Sans Mono CJK SC' \
-    --font-size=16 -- /bin/bash "$entry" < /proc/self/fd/0
+  # FbTerm hides the kernel cursor by writing to stdin. A fresh O_RDWR open
+  # also keeps its O_NONBLOCK changes off the parent console.
+  KLB_FB_MARKER="$marker/started" KLBURN_FBTERM_VT="$terminal" LC_ALL=C.UTF-8 \
+    "${KLB_FBTERM_CMD[@]}" /bin/bash "$entry" <> /proc/self/fd/0
   local rc=$?
   if [[ -e "$marker/started" ]]; then
     rm "$marker/started"; rmdir "$marker"; exit "$rc"

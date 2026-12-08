@@ -1859,11 +1859,22 @@ check "打印样式里判定行不能用 flex（否则徽章/名称/详情叠印
 # 4.03pt 右溢出回归：WeasyPrint 61 不实现 flex 收缩/gap，封面二维码卡按 max-content
 # 排布时 URL 会把页面右边界顶穿。打印样式必须收紧卡片并允许 URL 任意断行。
 check "打印样式里二维码卡要能收窄且不留 max-content 宽度（max-width + min-width:0）" "1" \
-      "$(printf '%s' "$CSSSRC" | grep -c '\.r1-qr-card{flex:0 1 auto;min-width:0;max-width:172px' || true)"
+      "$(printf '%s' "$CSSSRC" | tr '\n' ' ' | grep -Ec '\.r1-qr-card\{[^}]*min-width:0;max-width:[0-9]+px' || true)"
+check "打印样式里 4 张 KPI 卡片保持横向四列排布（display:table + table-layout:fixed）" "1" \
+      "$(printf '%s' "$CSSSRC" | tr '\n' ' ' | grep -Ec '\.r1-kpi-grid\{display:table;width:100%;table-layout:fixed' || true)"
 check "打印样式里分享 URL 必须允许任意断行（overflow-wrap:anywhere / word-break:break-all）" "1" \
       "$(printf '%s' "$CSSSRC" | tr '\n' ' ' | grep -Ec '\.r1-share-pill[^{]*\{[^}]*(overflow-wrap:anywhere|word-break:break-all)' || true)"
 check "打印样式里二维码 SVG 收窄到 44px（给 URL 让出横向空间）" "1" \
       "$(printf '%s' "$CSSSRC" | grep -c '\.qr-svg{width:44px;height:44px}' || true)"
+
+check "A4 每张 KPI 使用 25% 的表格单元格" "1" \
+      "$(printf '%s' "$CSSSRC" | tr '\n' ' ' | grep -Ec '\.r1-kpi-card\{display:table-cell;width:25%' || true)"
+
+if python3 "$ROOT/tests/lib/customer-raw-blocks.py" "$GEN" "$TMP/raw-blocks"; then
+  ok "中英文客户报告各有 25 个默认折叠的原始日志，标题、正文和本地原件逐项一致"
+else
+  bad "客户报告的原始日志缺失、串项或内容发生变化"
+fi
 
 # 再真转一次。没装 weasyprint 就跳过——盘里有，开发机上不一定有，
 # 而"这台机器没装工具"绝不能当成代码有问题（§2-2 的同款道理）。

@@ -1438,7 +1438,7 @@ mut_disk_console_restores_blanking() {
 }
 
 mut_disk_console_input_isolation() {
-  replace_line "$RT/lib/storage.sh" '    < /proc/self/fd/0 || terminal_rc=$?' '    || terminal_rc=$?'
+  replace_line "$RT/lib/storage.sh" '    <> /proc/self/fd/0 || terminal_rc=$?' '    || terminal_rc=$?'
 }
 
 mut_disk_console_no_receipt() {

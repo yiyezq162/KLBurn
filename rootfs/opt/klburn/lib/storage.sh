@@ -403,10 +403,9 @@ disk_confirm_console() {
   fi
   # 独立 HOME 不读取现场用户的 fbterm 配置/输入法，不改变全局 locale 或字体。
   # 总超时是两道原有倒计时外加启动余量，异常退出不能留下无人值守的终端。
-  HOME="$session" LC_ALL=C.UTF-8 timeout --foreground --kill-after=5s "$(( timeout + 75 ))" \
-    fbterm --font-names='Noto Sans Mono CJK SC' --font-size=16 \
-    -- /bin/bash /opt/klburn/disk-confirm-console.sh "$session" "$timeout" \
-    < /proc/self/fd/0 || terminal_rc=$?
+  KLBURN_FBTERM_VT="$(tty)" HOME="$session" LC_ALL=C.UTF-8 timeout --foreground --kill-after=5s "$(( timeout + 75 ))" \
+    "${KLB_FBTERM_CMD[@]}" /bin/bash /opt/klburn/disk-confirm-console.sh "$session" "$timeout" \
+    <> /proc/self/fd/0 || terminal_rc=$?
   # 重新打开 stdin 创建独立的 open file description；dup/子 shell 仍会共享状态。
   # FbTerm 对 dup(stdin) 设置 O_NONBLOCK 且不恢复，不能让它污染主流程收尾菜单。
   # FbTerm 1.7 的 Screen 析构会发送 ESC[9;10]，重新启用十分钟熄屏。
@@ -446,47 +445,103 @@ confirm_disk_write() {
     return $?
   fi
 
-  brand_bar "$(panel_width)" "DISK STRESS CONFIRM"
-  section "DISK STRESS TEST  (OPTIONAL, DESTRUCTIVE)"
-  printf '  Disk %sinventory%s (model / capacity / serial / firmware / SMART health)\n' "$C_GRN" "$C_RST"
-  printf '  has %salready been collected%s and will appear in the report either way.\n\n' "$C_GRN" "$C_RST"
-  printf '%s' "$C_RED$C_BLD"
-  disk_warning_zh '警告：破坏性硬盘测试'
-  printf '  WARNING: DESTRUCTIVE DISK TEST\n\n'
-  disk_warning_zh '测试将直接向下列硬盘写入数据，覆盖原有内容！'
-  printf '  This test writes directly to the disks listed below,\n'
-  printf '  overwriting existing data!\n\n'
-  disk_warning_zh '写入测速阶段就会覆盖数据，无需等到硬盘压力测试。'
-  printf '  Data overwriting begins during the write benchmark,\n'
-  printf '  BEFORE the disk stress test.\n\n'
-  disk_warning_zh '测试导致数据丢失，一切损失由测试者负责。'
-  printf '  The test causes data loss. The operator is responsible\n'
-  printf '  for all resulting losses.\n'
-  printf '%s' "$C_RST"
-  printf '  %sDefault is to SKIP. Only continue if you really mean to wipe these disks.%s\n\n' "$C_YEL" "$C_RST"
+  local w rail hair sep_w BRAND_COMPACT=1
+  w="$(panel_width)"
+  rail='|'; hair='-'
+  if ui_is_unicode; then
+    rail='▎'
+    hair="$(_ui_hair)"
+  fi
+  sep_w=$(( w - 3 )); (( sep_w < 10 )) && sep_w=10
+  [[ -t 1 ]] && { screen_home; screen_end; }
 
-  printf '  %-14s %10s  %-26s %-20s %s\n' "DEVICE" "SIZE" "MODEL" "SERIAL" "PARTITION TABLE"
-  hr2
+  local c_rail_bad="$C_RED$C_BLD" c_rail_ok="$C_GRN" c_rail_warn="$C_YEL" c_rail_cyn="$C_CYN"
+  local c_rail_dim="${PC[sep]:-$C_GRY}" c_bri="${PC[bright]:-$C_BLD}" c_slv=""
+  [[ -n "${C_RST:-}" ]] && c_slv=$'\033[37m'
+
+  brand_bar "$w" "DISK STRESS CONFIRM"
+  box_rule "$w"
+  printf '\n'
+  if [[ "${KLB_DISK_CJK:-0}" == 1 ]]; then
+    printf '%s%s%s %s破坏性硬盘写盘确认（可选）%s  %s·%s  %sDISK STRESS TEST (DESTRUCTIVE)%s\n' \
+      "$c_rail_bad" "$rail" "$C_RST" "$C_RED$C_BLD" "$C_RST" "$c_rail_dim" "$C_RST" "$c_slv" "$C_RST"
+  else
+    printf '%s%s%s %sDISK STRESS TEST  (OPTIONAL, DESTRUCTIVE)%s\n' \
+      "$c_rail_bad" "$rail" "$C_RST" "$C_RED$C_BLD" "$C_RST"
+  fi
+  printf '%s%s%s %s%s%s\n' "$c_rail_dim" "$rail" "$C_RST" "$c_rail_dim" "$(_ui_repeat "$hair" "$sep_w")" "$C_RST"
+
+  if [[ "${KLB_DISK_CJK:-0}" == 1 ]]; then
+    printf '%s%s%s  %s● 硬盘清单与 SMART 健康信息已采集完成，跳过写盘仍完整保留在报告中。%s\n' \
+      "$c_rail_ok" "$rail" "$C_RST" "$C_GRN" "$C_RST"
+  fi
+  printf '%s%s%s  %sDisk %sinventory%s (model / capacity / serial / firmware / SMART health) has %salready been collected%s.%s\n' \
+    "$c_rail_ok" "$rail" "$C_RST" "$c_slv" "$C_GRN" "$c_slv" "$C_GRN" "$c_slv" "$C_RST"
+  printf '\n'
+
+  if [[ "${KLB_DISK_CJK:-0}" == 1 ]]; then
+    printf '%s%s%s  %s警告：破坏性硬盘测试%s  %s·%s  %sWARNING: DESTRUCTIVE DISK TEST%s\n' \
+      "$c_rail_bad" "$rail" "$C_RST" "$C_RED$C_BLD" "$C_RST" "$c_rail_dim" "$C_RST" "$C_RED$C_BLD" "$C_RST"
+    printf '%s%s%s  %s测试将直接向下列硬盘写入数据，覆盖原有内容！%s\n' "$c_rail_bad" "$rail" "$C_RST" "$C_RED$C_BLD" "$C_RST"
+    printf '%s%s%s  %sThis test writes directly to the disks listed below, overwriting existing data!%s\n' "$c_rail_bad" "$rail" "$C_RST" "$c_slv" "$C_RST"
+    printf '%s%s%s  %s写入测速阶段就会覆盖数据，无需等到硬盘压力测试。%s\n' "$c_rail_bad" "$rail" "$C_RST" "$C_RED$C_BLD" "$C_RST"
+    printf '%s%s%s  %sData overwriting begins during the write benchmark, BEFORE the disk stress test.%s\n' "$c_rail_bad" "$rail" "$C_RST" "$c_slv" "$C_RST"
+    printf '%s%s%s  %s测试导致数据丢失，一切损失由测试者负责。%s\n' "$c_rail_bad" "$rail" "$C_RST" "$C_RED$C_BLD" "$C_RST"
+    printf '%s%s%s  %sThe test causes data loss. The operator is responsible for all resulting losses.%s\n' "$c_rail_bad" "$rail" "$C_RST" "$c_slv" "$C_RST"
+  else
+    printf '%s%s%s  %sWARNING: DESTRUCTIVE DISK TEST%s\n' "$c_rail_bad" "$rail" "$C_RST" "$C_RED$C_BLD" "$C_RST"
+    printf '%s%s%s  %sThis test writes directly to the disks listed below, overwriting existing data!%s\n' "$c_rail_bad" "$rail" "$C_RST" "$C_RED$C_BLD" "$C_RST"
+    printf '%s%s%s  %sData overwriting begins during the write benchmark, BEFORE the disk stress test.%s\n' "$c_rail_bad" "$rail" "$C_RST" "$C_RED$C_BLD" "$C_RST"
+    printf '%s%s%s  %sThe test causes data loss. The operator is responsible for all resulting losses.%s\n' "$c_rail_bad" "$rail" "$C_RST" "$C_RED$C_BLD" "$C_RST"
+  fi
+  printf '%s%s%s  %sDefault is to SKIP. Only continue if you really mean to wipe these disks.%s\n\n' \
+    "$c_rail_warn" "$rail" "$C_RST" "$C_YEL" "$C_RST"
+
+  if [[ "${KLB_DISK_CJK:-0}" == 1 ]]; then
+    printf '%s%s%s %s待写入目标硬盘清单%s\n' "$c_rail_cyn" "$rail" "$C_RST" "$C_CYN$C_BLD" "$C_RST"
+  else
+    printf '%s%s%s %sTARGET DISKS TO BE OVERWRITTEN%s\n' "$c_rail_cyn" "$rail" "$C_RST" "$C_CYN$C_BLD" "$C_RST"
+  fi
+  printf '%s%s%s  %s%-14s %10s  %-26s %-20s %s%s\n' \
+    "$c_rail_cyn" "$rail" "$C_RST" "$c_slv" "DEVICE" "SIZE" "MODEL" "SERIAL" "PARTITION TABLE" "$C_RST"
+  printf '%s%s%s %s%s%s\n' "$c_rail_dim" "$rail" "$C_RST" "$c_rail_dim" "$(_ui_repeat "$hair" "$sep_w")" "$C_RST"
   local rec path size model serial rota tran pttype
   for rec in "${DISK_INFO[@]}"; do
     IFS='|' read -r path size model serial rota tran pttype <<< "$rec"
-    local flag="none (looks blank)"
+    local flag="${c_slv}none (looks blank)${C_RST}" row_rail="$c_rail_cyn"
     if [[ "$pttype" != "none" && "$pttype" != "-" ]]; then
       flag="${C_YEL}${pttype} -- HAS EXISTING DATA${C_RST}"
+      row_rail="$c_rail_warn"
     fi
-    printf '  %-14s %10s  %-26.26s %-20.20s %b\n' "$path" "$size" "$model" "$serial" "$flag"
+    printf '%s%s%s  %s%-14s%s %s%10s%s  %s%-26.26s%s %s%-20.20s%s %b\n' \
+      "$row_rail" "$rail" "$C_RST" \
+      "$C_CYN" "$path" "$C_RST" \
+      "$c_bri" "$size" "$C_RST" \
+      "$c_bri" "$model" "$C_RST" \
+      "$c_slv" "$serial" "$C_RST" \
+      "$flag"
   done
-  hr2
 
   if (( ${#DISK_EXCLUDED[@]} )); then
-    printf '  %sExcluded (will NOT be touched):%s\n' "$C_GRN" "$C_RST"
+    printf '\n'
+    if [[ "${KLB_DISK_CJK:-0}" == 1 ]]; then
+      printf '%s%s%s %s已安全排除（绝不写入）%s  %s·  Excluded (will NOT be touched)%s\n' \
+        "$c_rail_ok" "$rail" "$C_RST" "$C_GRN" "$C_RST" "$c_rail_dim" "$C_RST"
+    else
+      printf '%s%s%s %sExcluded (will NOT be touched):%s\n' "$c_rail_ok" "$rail" "$C_RST" "$C_GRN" "$C_RST"
+    fi
     local e epath esize emodel ewhy
     for e in "${DISK_EXCLUDED[@]}"; do
       IFS='|' read -r epath esize emodel ewhy <<< "$e"
-      printf '    %-14s %10s  %s\n' "$epath" "$esize" "$ewhy"
+      printf '%s%s%s  %s%-14s%s %s%10s%s  %s%s%s\n' \
+        "$c_rail_ok" "$rail" "$C_RST" \
+        "$c_slv" "$epath" "$C_RST" \
+        "$c_slv" "$esize" "$C_RST" \
+        "$c_rail_dim" "$ewhy" "$C_RST"
     done
-    printf '\n'
   fi
+  printf '\n'
+  box_rule "$w"
 
   # ---------------- 第 1 关：打 y 或 yes 再回车 ----------------
   #
@@ -503,11 +558,15 @@ confirm_disk_write() {
   #
   #    ⚠️ 放宽的**只有认哪些字符串**。两关都要回车、两关都在、默认全是跳过，
   #      这三条一个都没动，test-hw-checks 和 mutate 里各有断言钉着。
-  disk_warning_zh '输入 y 或 yes 并按回车，进入最终确认。'
-  printf '  %sType  y  or  yes  and press ENTER to continue to the final confirmation.%s\n' "$C_BLD" "$C_RST"
-  disk_warning_zh '直接回车、其他输入或超时：跳过破坏性硬盘测试。'
+  if [[ "${KLB_DISK_CJK:-0}" == 1 ]]; then
+    printf '  %s输入 y 或 yes 并按回车，进入最终确认。%s\n' "$c_bri" "$C_RST"
+  fi
+  printf '  %sType  y  or  yes  and press ENTER to continue to the final confirmation.%s\n' "$c_bri" "$C_RST"
+  if [[ "${KLB_DISK_CJK:-0}" == 1 ]]; then
+    printf '  %s直接回车、其他输入或超时：跳过破坏性硬盘测试。%s\n' "$c_rail_dim" "$C_RST"
+  fi
   printf '  %sENTER alone, any other text (typo included), or %ds timeout  ->  SKIP.%s\n\n' \
-    "$C_GRY" "$timeout" "$C_RST"
+    "$c_rail_dim" "$timeout" "$C_RST"
 
   local answer=""
   if ! read_line_countdown answer "$timeout" "  Type y or yes to continue >"; then
@@ -530,26 +589,33 @@ confirm_disk_write() {
   fi
 
   # ---------------- 第 2 关：最终警告面板 ----------------
-  printf '\n%s' "$C_RED$C_BLD"
-  printf '  +==========================================================+\n'
-  disk_warning_zh '                  最终警告'
-  printf '                    FINAL WARNING\n'
-  printf '  +==========================================================+\n'
-  disk_warning_zh '下列硬盘上的原有数据将被覆盖，此操作无法撤销！'
-  printf '  Existing data on the disks below will be overwritten.\n'
-  printf '  This action CANNOT be undone!\n\n'
-  disk_warning_zh '请确认重要数据已备份，再继续测试。'
-  printf '  Back up all important data before proceeding.\n\n'
-  disk_warning_zh '测试导致数据丢失，一切损失由测试者负责。'
-  printf '  The test causes data loss. The operator is responsible\n'
-  printf '  for all resulting losses.\n'
-  printf '  +==========================================================+\n'
-  printf '%s' "$C_RST"
-  local rec path size model serial rota tran pttype
+  printf '\n'
+  box_rule "$w"
+  if [[ "${KLB_DISK_CJK:-0}" == 1 ]]; then
+    printf '%s%s%s %s最终警告%s  %s·%s  %sFINAL WARNING%s\n' \
+      "$c_rail_bad" "$rail" "$C_RST" "$C_RED$C_BLD" "$C_RST" "$c_rail_dim" "$C_RST" "$C_RED$C_BLD" "$C_RST"
+  else
+    printf '%s%s%s %sFINAL WARNING%s\n' "$c_rail_bad" "$rail" "$C_RST" "$C_RED$C_BLD" "$C_RST"
+  fi
+  printf '%s%s%s %s%s%s\n' "$c_rail_bad" "$rail" "$C_RST" "$c_rail_dim" "$(_ui_repeat "$hair" "$sep_w")" "$C_RST"
+  if [[ "${KLB_DISK_CJK:-0}" == 1 ]]; then
+    printf '%s%s%s  %s下列硬盘上的原有数据将被覆盖，此操作无法撤销！%s\n' "$c_rail_bad" "$rail" "$C_RST" "$C_RED$C_BLD" "$C_RST"
+    printf '%s%s%s  %sExisting data on the disks below will be overwritten. This action CANNOT be undone!%s\n' "$c_rail_bad" "$rail" "$C_RST" "$c_slv" "$C_RST"
+    printf '%s%s%s  %s请确认重要数据已备份，再继续测试。 / Back up all important data before proceeding.%s\n' "$c_rail_bad" "$rail" "$C_RST" "$c_slv" "$C_RST"
+    printf '%s%s%s  %s测试导致数据丢失，一切损失由测试者负责。%s\n' "$c_rail_bad" "$rail" "$C_RST" "$C_RED$C_BLD" "$C_RST"
+    printf '%s%s%s  %sThe test causes data loss. The operator is responsible for all resulting losses.%s\n' "$c_rail_bad" "$rail" "$C_RST" "$c_slv" "$C_RST"
+  else
+    printf '%s%s%s  %sExisting data on the disks below will be overwritten. This action CANNOT be undone!%s\n' "$c_rail_bad" "$rail" "$C_RST" "$C_RED$C_BLD" "$C_RST"
+    printf '%s%s%s  %sBack up all important data before proceeding.%s\n' "$c_rail_bad" "$rail" "$C_RST" "$C_RED$C_BLD" "$C_RST"
+    printf '%s%s%s  %sThe test causes data loss. The operator is responsible for all resulting losses.%s\n' "$c_rail_bad" "$rail" "$C_RST" "$C_RED$C_BLD" "$C_RST"
+  fi
+  printf '%s%s%s %s%s%s\n' "$c_rail_bad" "$rail" "$C_RST" "$c_rail_dim" "$(_ui_repeat "$hair" "$sep_w")" "$C_RST"
   for rec in "${DISK_INFO[@]}"; do
     IFS='|' read -r path size model serial rota tran pttype <<< "$rec"
-    printf '  %s   %-14s %10s  %-24.24s%s\n' "$C_RED$C_BLD" "$path" "$size" "$model" "$C_RST"
+    printf '%s%s%s  %s%-14s %10s  %-26.26s %-20.20s%s\n' \
+      "$c_rail_bad" "$rail" "$C_RST" "$C_RED$C_BLD" "$path" "$size" "$model" "$serial" "$C_RST"
   done
+  box_rule "$w"
   printf '\n'
   # ⚠️ 两关的操作方式必须**一模一样**：都是打字 + 回车。
   #
@@ -562,13 +628,16 @@ confirm_disk_write() {
   #   * 别的什么都不擦：打错（yas / ye / n）、直接回车、超时
   # `[n]` 那一项也去掉了 —— "不擦"是默认动作，不需要专门给它一个按键，
   # 列出来反而让人以为"必须选一个"。
-  printf '  %s[YES]%s  erase and stress-test these disks\n' "$C_BLD" "$C_RST"
-  disk_warning_zh '输入 y 或 yes 并按回车，授权覆盖数据并继续测试。'
-  printf '  Type y or yes and press ENTER to authorize\n'
-  printf '  data overwriting and continue testing.\n'
-  disk_warning_zh '直接回车、其他输入或超时：跳过破坏性硬盘测试。'
-  printf '  %sENTER alone, any other input, or %ds timeout:\n' "$C_GRY" "60"
-  printf '  SKIP destructive disk testing.%s\n\n' "$C_RST"
+  printf '  %s[YES]%s  erase and stress-test these disks\n' "$c_bri" "$C_RST"
+  if [[ "${KLB_DISK_CJK:-0}" == 1 ]]; then
+    printf '  %s输入 y 或 yes 并按回车，授权覆盖数据并继续测试。%s\n' "$c_bri" "$C_RST"
+  fi
+  printf '  Type y or yes and press ENTER to authorize data overwriting and continue testing.\n'
+  if [[ "${KLB_DISK_CJK:-0}" == 1 ]]; then
+    printf '  %s直接回车、其他输入或超时：跳过破坏性硬盘测试。%s\n' "$c_rail_dim" "$C_RST"
+  fi
+  printf '  %sENTER alone, any other input, or %ds timeout: SKIP destructive disk testing.%s\n\n' \
+    "$c_rail_dim" "60" "$C_RST"
 
   local answer2="" final_timeout=60
   if ! read_line_countdown answer2 "$final_timeout" \

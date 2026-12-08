@@ -147,21 +147,44 @@ padding:1px 5px;border-radius:3px;color:var(--slate-800)}
 @media print{
   body{background:#fff;font-size:10pt;padding:0}
   .wrap{border:none;box-shadow:none;border-radius:0;max-width:none;overflow:visible}
-  header.r1-header{border-radius:6px;padding:16px 20px 14px}
-  .r1-summary-strip{padding:10px 20px}
-  .r1-kpi-grid{padding:14px 20px 4px;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}
-  .r1-body{padding:12px 20px 0}
-  /* 封面二维码卡必须留在 A4 右边界内：打印引擎不实现 flex 收缩与 gap，
-     只按 max-content 排布，所以这里直接收紧卡片尺寸并允许 URL 任意断行。 */
-  .r1-hero-cards{flex-wrap:wrap;min-width:0;max-width:100%}
-  .r1-qr-card{flex:0 1 auto;min-width:0;max-width:172px;padding:7px 9px;gap:8px}
-  .qr-box{padding:3px}
+  header.r1-header{border-radius:6px;padding:15px 18px 13px}
+  /* 打印布局不依赖 flex gap 与 CSS Grid minmax(0,1fr)，改用 table 与显式外边距避免叠字与卡片竖堆。 */
+  .r1-hero-row{display:table;width:100%;table-layout:fixed}
+  .r1-hero-main{display:table-cell;vertical-align:middle;padding-right:14px}
+  .r1-eyebrow{display:block;margin-bottom:7px;line-height:1.4}
+  .r1-scope-pill{display:inline-block;margin-right:12px;padding:2px 9px;vertical-align:middle;font-size:10.5px}
+  .r1-scope-pill b{margin-left:5px}
+  .company{display:inline-block;vertical-align:middle;font-size:11px}
+  header.r1-header h1{font-size:20px;margin:0 0 8px;line-height:1.25}
+  header.r1-header .sub{display:block;font-size:11px;line-height:1.65;margin-top:2px}
+  header.r1-header .sub > span{display:inline-block;margin-right:14px}
+  .r1-hero-cards{display:table-cell;width:216px;vertical-align:middle;text-align:right}
+  .verdict{display:block;width:100%;min-width:0;padding:9px 12px;border-radius:8px;box-sizing:border-box}
+  .verdict-main{font-size:21px;letter-spacing:2px}
+  .verdict-sub{font-size:10.5px;margin-top:2px}
+  .r1-qr-card{display:table;width:100%;min-width:0;max-width:216px;table-layout:fixed;margin-top:8px;
+    padding:7px 10px;border-radius:8px;box-sizing:border-box;text-align:left}
+  .qr-box{display:table-cell;width:50px;vertical-align:middle;background:transparent;padding:0;border-radius:0}
   .qr-svg{width:44px;height:44px}
-  .r1-qr-title{font-size:10px;line-height:1.3;margin-bottom:2px}
-  .r1-share-pill,.r1-share-url{font-size:9.5px;line-height:1.35;max-width:100%;min-width:0;
+  .r1-qr-card .qr-svg{display:block;background:#ffffff;padding:3px;border-radius:5px;box-sizing:content-box}
+  .r1-qr-meta{display:table-cell;vertical-align:middle;padding-left:10px;padding-right:2px;
+    min-width:0;overflow-wrap:anywhere;word-break:break-all}
+  .r1-qr-title{font-size:9.5px;line-height:1.3;margin-bottom:3px;white-space:nowrap}
+  .r1-share-pill,.r1-share-url{font-size:8.5px;line-height:1.35;max-width:100%;min-width:0;
     overflow-wrap:anywhere;word-break:break-all}
-  .r1-share-pill code,.r1-share-url code{font-size:9.5px;display:block;max-width:100%;
+  .r1-share-pill code,.r1-share-url code{font-size:8.5px;line-height:1.35;display:block;max-width:100%;
     white-space:normal;overflow-wrap:anywhere;word-break:break-all}
+  .r1-summary-strip{display:table;width:100%;table-layout:auto;padding:8px 18px;font-size:11px;box-sizing:border-box}
+  .r1-summary-strip > div{display:table-cell;vertical-align:baseline}
+  .r1-summary-counts{text-align:right;padding-left:14px;font-size:10.5px;white-space:nowrap}
+  .r1-kpi-grid{display:table;width:100%;table-layout:fixed;border-collapse:separate;
+    border-spacing:8px 0;padding:10px 10px 2px;margin:0;box-sizing:border-box}
+  .r1-kpi-card{display:table-cell;width:25%;vertical-align:top;padding:9px 11px;border-radius:8px;
+    box-sizing:border-box}
+  .r1-kpi-label{font-size:9.5px;margin-bottom:3px}
+  .r1-kpi-val{font-size:12.5px;line-height:1.25;word-break:break-word}
+  .r1-kpi-sub{font-size:9.5px;margin-top:3px;line-height:1.35}
+  .r1-body{padding:10px 18px 0}
   thead{display:table-header-group}
   tr,.chart,.result-row,details,.verdict-bar,.r1-kpi-card{break-inside:avoid;page-break-inside:avoid}
   h2,h3{break-after:avoid;page-break-after:avoid}
@@ -170,7 +193,7 @@ padding:1px 5px;border-radius:3px;color:var(--slate-800)}
   tr.result-row{display:table-row}
   .kv{display:block;padding:6px 12px}
   .kv div{display:block}
-  .kv b{display:inline-block}
+  .kv b{display:inline-block;min-width:138px;padding-right:10px}
   details:not([open]) > *:not(summary){display:none !important}
   details:not([open]) > summary::after{
     content:"  (full output in accompanying .html)";font-weight:400;
@@ -179,7 +202,8 @@ padding:1px 5px;border-radius:3px;color:var(--slate-800)}
   .tablewrap{overflow:visible}
   table{table-layout:fixed;font-size:8pt}
   th,td{padding:4px 5px;white-space:normal;overflow-wrap:break-word;word-break:break-all}
-  thead th,th{background:#f1f5f9;color:#1e293b;border-top:1px solid #cbd5e1;border-bottom:1.5px solid #94a3b8}
+  thead th,th{background:#f1f5f9;color:#1e293b;border-top:1px solid #cbd5e1;border-bottom:1.5px solid #94a3b8;
+    font-size:7.5pt;white-space:normal;overflow-wrap:break-word;word-break:break-word}
 }
 """
 

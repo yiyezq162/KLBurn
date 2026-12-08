@@ -62,9 +62,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
-banner
-info "KLBurn v${KLBURN_VERSION:-?} (git ${GIT_COMMIT:-unknown})  built ${BUILD_DATE:-?}  base ${BASE_OS:-?}"
-info "Kernel: $(uname -r)"
+banner full
+_log_raw "[$(ts)] INFO  KLBurn v${KLBURN_VERSION:-?} (git ${GIT_COMMIT:-unknown})  built ${BUILD_DATE:-?}  base ${BASE_OS:-?}"
+_log_raw "[$(ts)] INFO  Kernel: $(uname -r)"
 
 # ---------------------------------------------------------------- 报告落盘位置
 section "STEP 1  LOCATE REPORT STORAGE"
@@ -781,7 +781,8 @@ unmount_data_partition
 while :; do
   screen_home
   screen_end
-  printf '%s\n  %s\n  %s > ' "$completion_frame" "$(ui_t done_keys_full)" "$(ui_t done_choice)"
+  printf '%s\n' "$completion_frame"
+  completion_footer full
   read -r -s -n 1 key
   printf '\n'
   case "$key" in

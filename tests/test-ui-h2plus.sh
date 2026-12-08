@@ -228,6 +228,63 @@ check "Unicode 帧使用标准青、绿与灰" "yes" \
 color_scan_rc=0
 grep -rEn '(38|48);(5|2);' "$ROOT/rootfs/opt/klburn" || color_scan_rc=$?
 check "盘内所有脚本与资源均无扩展色 SGR" 1 "$color_scan_rc"
+# Exercise the same binary PPM gate used by the QEMU harness.
+if python3 - "$ROOT/tests/lib/fbterm-pixels.py" "$TMP/frame.ppm" <<'PYPIX'
+import subprocess
+import sys
+from pathlib import Path
+
+gate, frame = sys.argv[1], Path(sys.argv[2])
+bg, ink = bytes((11, 17, 27)), bytes((89, 107, 130))
+raster = bytearray(bg * (1280 * 800))
+rule = 26 * 1280 * 3
+raster[rule:rule+1278*3] = ink * 1278
+
+def probe(data, expected, reason=""):
+    frame.write_bytes(b"P6\n1280 800\n255\n" + data)
+    result = subprocess.run([sys.executable, gate, "--require-rule", frame],
+                            capture_output=True, text=True)
+    assert result.returncode == expected and reason in result.stderr, result
+
+probe(raster, 0)
+broken = raster.copy()
+for x in range(8, 1278, 9):
+    broken[rule+x*3:rule+x*3+3] = bg
+probe(broken, 1, "horizontal rule")
+probe(raster[:-3] + ink, 1, "bottom")
+probe(bytearray(len(raster)), 1, "background")
+broken = raster.copy()
+for y in range(100, 118):
+    broken[y*3840:y*3840+54] = bytes((85, 255, 85))*18
+probe(broken, 1, "VGA background")
+PYPIX
+then ok "QEMU 像素守卫接受完整横线，拦截断续横线、底边裁切、黑底及局部 VGA 色块"
+else bad "QEMU 像素守卫正反样本" "全部符合预期" "见上方断言"; fi
+
+# Use a real PTY for the negative cases: TERM or a stale launcher marker alone
+# must never initialize an SSH, serial or ordinary local terminal.
+cat > "$TMP/probe-palette.sh" <<'PROBE'
+source "$LIB/core.sh"
+source "$LIB/ui.sh"
+echo "$FBTERM_DISPLAY"
+PROBE
+for scenario in pipe ssh serial tty; do
+  (
+    export LIB
+    export KLBURN_FBTERM_VT=/dev/tty1 KLBURN_FBTERM=1 TERM=fbterm
+    case "$scenario" in
+      pipe) bash "$TMP/probe-palette.sh" ;;
+      ssh|serial|tty)
+        case "$scenario" in
+          ssh) export SSH_TTY=/dev/pts/3 ;;
+          serial) export KLBURN_FBTERM_VT=/dev/ttyS0 TERM=linux ;;
+          tty) unset KLBURN_FBTERM ;;
+        esac
+        script -qec "bash '$TMP/probe-palette.sh'" /dev/null ;;
+    esac
+  ) > "$TMP/palette-$scenario"
+  check "$scenario 不触发 fbterm 私有调色或 VT 切换" 0 "$(tr -d '\r\n' < "$TMP/palette-$scenario")"
+done
 check "正常帧零背景色" "0" "$(python3 -c '
 import re, sys
 s = sys.stdin.read()
@@ -404,6 +461,10 @@ f8_plain="$(printf '%s' "$f8_col" | strip_ansi)"
 f8_lines="$(printf '%s\n' "$f8_plain" | wc -l | tr -d ' ')"
 check "8 卡全量帧完整装入 120x34（行数 <= 34）" "yes" "$( (( f8_lines <= 34 )) && echo yes || echo no )"
 check "8 卡全量帧每行显示宽度恰好 120 列" "0" "$(check_disp_width 120 "$f8_plain")"
+f8_fb="$(dash_telemetry_panel 142 "$TMP/telemetry_8gpu_1fault.json" STANDARD 612 900 | strip_ansi)"
+check "142×44 fbterm 八卡双列每行恰为 142 列" 0 "$(check_disp_width 142 "$f8_fb")"
+check "八卡屏连同底部光标可放入 44 行" yes \
+  "$( [[ "$(wc -l <<< "$f8_fb")" -le 43 && "$f8_fb" == *'故障: GSP'* ]] && echo yes || echo no )"
 check "8 卡全部列出：7 张 ● 就绪 + 1 张 故障: GSP 异常" "yes" \
   "$( [[ "$(printf '%s\n' "$f8_plain" | grep -c '● 就绪' || true)" == "7" && "$(printf '%s\n' "$f8_plain" | grep -c '故障: GSP 异常' || true)" == "1" ]] && echo yes || echo no )"
 check "单卡故障时阶段条与进度条保持冷静冷青（零 1;31m 红字污染）" "0" \
@@ -683,6 +744,29 @@ KLBURN_LANG=zh; KLB_DISK_CJK=1; UI_ASCII=0; KLB_TUI_ASCII=0; panel_palette 0
 df3_zh="$(dash_telemetry_panel 120 "$TMP/telemetry_mixed_disk_fail3.json" "STANDARD" 300 900)"
 check "zh 120列 多故障盘显示 6 盘 3 故障(sda,sdb+1) 34-40°C" "yes" \
   "$([[ "$df3_zh" == *"6 盘 3 故障(sda,sdb+1) 34-40°C"* ]] && echo yes || echo no)"
+
+echo
+echo "=== 10. FbTerm 连续线条与 H2+ 菜单/收尾屏回归 ==="
+KLBURN_LANG=zh; KLB_DISK_CJK=1; UI_ASCII=0; KLB_TUI_ASCII=0; FBTERM_DISPLAY=1; panel_palette 1
+fb142_col="$(dash_telemetry_panel 142 "$TMP/telemetry_8gpu_1fault.json" "STANDARD" 612 900)"
+fb142_plain="$(printf '%s' "$fb142_col" | strip_ansi)"
+check "fbterm 142列使用连续细横线 ― 与实心进度条 ▬" "yes" \
+  "$([[ "$fb142_plain" == *"―"* && "$fb142_plain" == *"▬"* ]] && echo yes || echo no)"
+check "fbterm 142列每行显示宽度恰好 142 列" "0" "$(check_disp_width 142 "$fb142_plain")"
+check "fbterm 142列零右侧竖线/加号" "0" "$(printf '%s\n' "$fb142_plain" | grep -cE '[|+▎│]$' || true)"
+
+scope_cjk="$(_select_scope_cjk_rows 142 | strip_ansi)"
+check "CJK 范围菜单含左竖轨 ▎、● 默认 与 [6] 只读说明" "yes" \
+  "$([[ "$scope_cjk" == *"▎"* && "$scope_cjk" == *"● 默认"* && "$scope_cjk" == *"只读"* && "$scope_cjk" == *"[6] 仅读取硬件信息"* ]] && echo yes || echo no)"
+dur_cjk="$(_select_duration_cjk_rows 142 "全量老化测试" "CPU / 内存 / GPU 并发跑满上述时长。" "全量模式不执行破坏性写盘；需要测盘请选择硬盘专项。" | strip_ansi)"
+check "CJK 时长菜单含左竖轨 ▎、当前范围与 ● 默认" "yes" \
+  "$([[ "$dur_cjk" == *"▎"* && "$dur_cjk" == *"范围：全量老化测试"* && "$dur_cjk" == *"● 默认"* ]] && echo yes || echo no)"
+
+info_uni_col="$(verdict_banner PASS info)"
+info_uni_plain="$(printf '%s' "$info_uni_col" | strip_ansi)"
+check "Unicode info 档结论屏不含绿色 1;32m 且标明非合格结论" "yes" \
+  "$([[ "$info_uni_col" != *"1;32m"* && "$info_uni_plain" == *"这不是合格结论"* ]] && echo yes || echo no)"
+FBTERM_DISPLAY=0; panel_palette 0
 
 echo
 printf '通过 %d 项，失败 %d 项\n' "$PASS" "$FAIL"
