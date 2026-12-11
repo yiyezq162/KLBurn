@@ -587,7 +587,9 @@ done
 for f in cfg_panel dash_burn dash_disk select_duration select_scope; do
   check "$f 第一行是标题条" "1" "$(declare -f "$f" | grep -c 'brand_bar' || true)"
 done
-check "破坏性写确认那屏也要有" "1" \
+# 破坏性写确认有**两屏**，两屏都要顶栏：第 2 关是整屏重画的（两屏连排会超过
+# 44 行，滚动会把顶栏顶出屏幕、提示行贴到最底一行，2026-12 fbterm 像素闸抓过）。
+check "破坏性写确认两屏都要有" "2" \
       "$(grep -c 'brand_bar' "$LIB/storage.sh" || true)"
 # ⚠️ 不能锚在行首（`^brand_bar`）：1.9.5 起收尾那一屏按范围分了两支
 # （TEST COMPLETE / INVENTORY COMPLETE），调用点缩进了两格，

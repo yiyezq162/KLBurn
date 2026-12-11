@@ -589,7 +589,18 @@ confirm_disk_write() {
   fi
 
   # ---------------- 第 2 关：最终警告面板 ----------------
-  printf '\n'
+  #
+  # ⚠️ 必须**整屏重画**：两屏内容加起来超过 44 行，若接着第 1 关往下打，
+  #    终端会滚动，把 H2+ 顶栏顶出屏幕，提示行也被挤到最底一行
+  #    （fbterm 像素闸 2026-12 抓到的 shot-disk-confirm-final 就是这么回来的）。
+  #    清屏 + 重画顶栏，两种输入模式（TTY 走 ESC、串口走换行）都安全。
+  if [[ -t 1 ]]; then
+    screen_home
+    screen_end
+    brand_bar "$w" "DISK STRESS CONFIRM"
+  else
+    printf '\n'
+  fi
   box_rule "$w"
   if [[ "${KLB_DISK_CJK:-0}" == 1 ]]; then
     printf '%s%s%s %s最终警告%s  %s·%s  %sFINAL WARNING%s\n' \

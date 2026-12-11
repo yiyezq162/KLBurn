@@ -25,6 +25,32 @@ def run(script, inputs=''):
                           input=inputs, text=True, capture_output=True, timeout=8)
 
 
+def run_tty(script, inputs=''):
+    """Run with stdout on a real PTY so the [[ -t 1 ]] screen-redraw path is taken."""
+    import os
+    import pty
+    master, slave = pty.openpty()
+    proc = subprocess.Popen(['bash', '-c', SETUP + script], cwd=ROOT,
+                            stdin=slave, stdout=slave, stderr=slave,
+                            close_fds=True)
+    os.close(slave)
+    try:
+        os.write(master, inputs.encode())
+        out = bytearray()
+        while True:
+            try:
+                chunk = os.read(master, 65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            out += chunk
+        proc.wait(timeout=8)
+    finally:
+        os.close(master)
+    return out.decode('utf-8', 'replace'), proc.returncode
+
+
 class DiskConsoleTests(unittest.TestCase):
     def test_terminal_nonblocking_input_does_not_leak_to_parent(self):
         for terminal_rc in (0, 1, 124):
@@ -86,6 +112,17 @@ confirm_disk_write 2
         result = run('DISK_CAND=(); KLB_DISK_CJK=1; confirm_disk_write 2')
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(result.stdout, '')
+
+    def test_final_gate_redraws_whole_screen_on_tty(self):
+        """Step 2 must clear and reprint the H2+ top bar, not scroll step 1 off-screen."""
+        out, rc = run_tty('KLB_DISK_CJK=1; confirm_disk_write 2', 'y\nyes\n')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('最终警告', out)
+        head, _, tail = out.rpartition('最终警告')
+        self.assertIn('Type y or yes to continue', head)
+        after_gate1 = head[head.rindex('Type y or yes to continue'):]
+        self.assertIn('\x1b[H\x1b[J', after_gate1,
+                      'final warning must start from a cleared screen (row 1)')
 
     def test_terminal_exit_alone_never_authorizes(self):
         for terminal_rc, receipt, expected in ((0, '', 1), (1, '', 1),
