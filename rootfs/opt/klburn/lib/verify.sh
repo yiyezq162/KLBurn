@@ -896,14 +896,14 @@ verify_disk_selftest() {
 # 拿 test_out 十份真机数据量过：每台 25~91 条数值型传感器带完整阈值，
 # 越线 0 条 —— 新判定在好机器上不许亮，这一条先验过才敢加。
 #
-# 三个坑：
+# 判读注意事项：
 #   1. **离散量传感器要整条跳过。**它的读数是 `0x80` 这种事件位、第四列是
 #      `0x0080` 而不是 ok/nc/cr，混着判会把 `PWR_Button` 判成异常。
 #      判据是"读数是数字"（正面判定），和 1.8.3 电源那次是同一课。
 #   2. **读数恰好为 0 一律降一级。**0 既可能是"这个位置没装部件"，也可能是
 #      "装了但停转/没输出"，**从读数上分不开** —— 分不开的东西不该去染
 #      客户的结论（report-policy 二-5）。所以 0 只判 WARN 并写明两种可能。
-#   3. 没有任何数值型阈值的传感器跳过：没有可比的东西，不是"没问题"。
+#   3. 无可用限值时只认明确异常状态，功率和电流只认 nr，不计入正常项。
 #   4. **已经查明没接交流电的那几路电源，它的 0 读数另算一档**（1.10.1）。
 #      见 lib/collect.sh 里 PSU_NOAC_IDS 的那段说明：check_psu 已经把
 #      「PSU3 没插线」写进报告了，这里再报一遍 Vin/Vout/风扇 三个 0，
@@ -919,6 +919,8 @@ ipmi_sensor_scan() {
   awk -F'|' -v noac="$noac" '
     function t(x) { gsub(/^[[:space:]]+/, "", x); gsub(/[[:space:]]+$/, "", x); return x }
     function isnum(x) { return (x ~ /^-?[0-9]+(\.[0-9]+)?$/) }
+    function crossed(lo, hi) { return lo != "" && hi != "" && lo >= hi }
+    function bound_count() { return (lo_c != "") + (lo_w != "") + (hi_c != "") + (hi_w != "") }
     # 阈值和读数都是 "600.000" 这种写法，整数就去掉小数尾巴
     function fmt(v) { return (v == int(v)) ? sprintf("%d", v) : sprintf("%.2f", v) }
     # 这条传感器是不是挂在"已知没接交流电"的那几路电源上。
@@ -928,7 +930,7 @@ ipmi_sensor_scan() {
       if (nnoac == 0) return 0
       u = toupper(nm)
       for (i = 1; i <= nnoac; i++)
-        if (u ~ ("^(PSU|PS)_?[ ]?" noacs[i] "([^0-9]|$)")) return 1
+        if (u ~ ("^(PSU|PS)_?[[:space:]]*" noacs[i] "([^0-9]|$)")) return 1
       return 0
     }
     BEGIN { nnoac = split(noac, noacs, /[[:space:]]+/)
@@ -944,14 +946,36 @@ ipmi_sensor_scan() {
       hi_c = isnum(ucr) ? ucr + 0 : (isnum(unr) ? unr + 0 : "")
       lo_w = isnum(lnc) ? lnc + 0 : ""
       hi_w = isnum(unc) ? unc + 0 : ""
-      if (lo_c == "" && hi_c == "" && lo_w == "" && hi_w == "" && status != "nr") next
+      # 先排除不可靠的负载上限，不能让它连带撤销有效下限。
+      load = (unit == "Watts" || unit == "Amps")
+      if (load) hi_w = hi_c = ""
+      # 同侧告警线与临界线倒置时不能猜哪条可信。跨侧只撤销冲突的两端，
+      # 先记下全部冲突，避免清掉一端后漏掉另一组。
+      before = bound_count()
+      if (hi_w != "" && hi_c != "" && hi_w > hi_c) hi_w = hi_c = ""
+      if (lo_w != "" && lo_c != "" && lo_w < lo_c) lo_w = lo_c = ""
+      cc = crossed(lo_c, hi_c); cw = crossed(lo_c, hi_w)
+      wc = crossed(lo_w, hi_c); ww = crossed(lo_w, hi_w)
+      if (cc || cw) lo_c = ""
+      if (wc || ww) lo_w = ""
+      if (cc || wc) hi_c = ""
+      if (cw || ww) hi_w = ""
+      remaining = bound_count()
+      bad_bounds = (remaining < before)
       v = val + 0
       lvl = "ok"; why = ""
-      if      (lo_c != "" && v < lo_c) { lvl = "crit"; why = "低于主板设定的临界下限 " fmt(lo_c) }
+      if (status == "nr") { lvl = "crit"; why = "管理控制器报告不可恢复状态" }
+      else if (lo_c != "" && v < lo_c) { lvl = "crit"; why = "低于主板设定的临界下限 " fmt(lo_c) }
       else if (hi_c != "" && v > hi_c) { lvl = "crit"; why = "高于主板设定的临界上限 " fmt(hi_c) }
       else if (lo_w != "" && v < lo_w) { lvl = "warn"; why = "低于主板设定的告警下限 " fmt(lo_w) }
       else if (hi_w != "" && v > hi_w) { lvl = "warn"; why = "高于主板设定的告警上限 " fmt(hi_w) }
-      if (status == "nr") { lvl = "crit"; why = "管理控制器报告不可恢复状态" }
+      # 剩余限值未越线也不能排除另一侧故障，例如温度上限倒置但下限有效。
+      if (lvl == "ok" && (bad_bounds || !remaining)) {
+        if (load) next
+        if (status == "cr") { lvl = "crit"; why = "管理控制器报告临界状态" }
+        else if (status == "nc") { lvl = "warn"; why = "管理控制器报告告警状态" }
+        else if (!remaining) next
+      }
       if (lvl == "crit" && v == 0 && (status != "nr" || on_noac_psu(name))) lvl = "zero"
       # ⚠️ **只有"读数恰好为 0"这一档才降级。** 同一路电源的散热片温度真超了
       #    上限，那是 crit，照样得亮 —— 没进电和部件过热是两回事。
@@ -1046,11 +1070,11 @@ verify_bmc_sensors() {
 
   if (( n_crit > 0 )); then
     result_add "verify_bmc_sensors" "部件传感器复查" "$ST_FAIL" \
-      "压测后有 ${n_crit} 项部件读数超出主板设定的临界范围：$(_sensor_list crit)。\
-这些上下限由主板厂商写入管理控制器，超出即表示对应部件或其供电异常，需检修后复测。" "$ev"
+      "压测后有 ${n_crit} 项部件传感器报告严重异常：$(_sensor_list crit)。\
+对应部件或其供电异常，需检修后复测。" "$ev"
   elif (( n_warn > 0 || n_zero > 0 )); then
     local msg=""
-    (( n_warn > 0 )) && msg="有 ${n_warn} 项部件读数越过主板设定的告警线（尚未到临界线）：$(_sensor_list warn)。"
+    (( n_warn > 0 )) && msg="有 ${n_warn} 项部件传感器告警：$(_sensor_list warn)。"
     (( n_zero > 0 )) && msg="${msg}有 ${n_zero} 项部件读数为 0：$(_sensor_list zero)。\
 读数为 0 既可能是该位置未安装部件，也可能是部件已停转或无输出，两者从读数上分不开。"
     result_add "verify_bmc_sensors" "部件传感器复查" "$ST_WARN" \
@@ -1058,7 +1082,7 @@ verify_bmc_sensors() {
   else
     result_add "verify_bmc_sensors" "部件传感器复查" "$ST_PASS" \
       "压测结束后核对 $(( n_all - n_noac )) 项部件传感器（风扇转速 / 温度 / 电压 / 功率等），\
-读数均在主板设定的上下限之内${noac_txt}" "raw/ipmi-sensors-post.txt"
+依据主板设定的上下限复查，未发现异常（功率和电流仅核对下限）${noac_txt}" "raw/ipmi-sensors-post.txt"
   fi
   unset -f _sensor_list
 }

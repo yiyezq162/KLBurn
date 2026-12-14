@@ -586,7 +586,7 @@ step "6/9 改写引导配置"
 
 # layerfs-path 显式指定，避免 casper 在只剩一层时还去猜
 # consoleblank=0 防止 2 小时长测时屏幕黑屏，现场看不到进度
-KERNEL_ARGS="layerfs-path=${BASE_LAYER} nouveau.modeset=0 modprobe.blacklist=nouveau consoleblank=0"
+KERNEL_ARGS="layerfs-path=${BASE_LAYER} nouveau.modeset=0 modprobe.blacklist=nouveau consoleblank=0 quiet loglevel=1 systemd.show_status=false"
 
 # ---- memtest86+：第二个启动项（1.9.2 新增）----
 #

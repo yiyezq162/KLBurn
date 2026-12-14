@@ -20,7 +20,7 @@ PUBLIC_EDITIONS = frozenset(("full", "mem"))
 
 _INTERNAL_TERMS_RE = re.compile(
     r"累计[读写]|读写总量|读取总量|异常掉电|非正常关机|已用百分比|使用小时|使用时长|损耗|剩余耐久|上电|data[ _-]*units[ _-]*(read|written)|total[ _-]*(host[ _-]*)?(bytes|lbas)[ _-]*(read|written)|host[ _-]*(reads|writes)|lifetime|endurance[ _-]*(used|remaining)|media[ _-]*wearout|percent(age)?[ _-]*(life[ _-]*)?(used|remaining)|total[ _-]*(nand|host)?[ _-]*writes|nand[ _-]*writes|\b(tbw|dwpd|smartmontools|hdparm|smartd|badblocks|lsusb|lscpu|lshw|lsscsi|rdmsr|dcgmi|fwts|fwupdmgr|memtest86|mcelog|lsmod|numactl|lspci|sysfs|procfs)\b|"
-    r"internal|客户版|内部报告|原始日志|通电|寿命|磨损|写入总量|"
+    r"internal|客户版|内部报告|原始日志|raw (telemetry )?logs\b|通电|寿命|磨损|写入总量|"
     r"power[ _-]*on|wear|percentage.used|smartctl|fio\b|nvme-cli|ipmitool|"
     r"stress(?:-ng|apptest)|nvidia-smi|gpu.burn|dmidecode|lspci|storcli|"
     r"weasyprint|open(?:dcdiag|blas)|memtester|sysbench|ethtool|lsblk|"
@@ -28,7 +28,7 @@ _INTERNAL_TERMS_RE = re.compile(
     r"p2pbandwidth|xlinpack|mlc_avx512|perccli|ssacli|arcconf|megacli|"
     r"power[ _-]*cycles|unsafe.shutdowns|available.spare|"
     r"results\.jsonl|klburn\.log|run_manifest|customer_report\.json",
-    re.I,
+    re.I | re.ASCII,  # Go 的 \b 只认 ASCII 单词边界。
 )
 
 # Exact match for Go regexp: ^[\p{L}\p{N} ._()+®™-]{1,100}$
@@ -40,6 +40,17 @@ def _is_public_char(ch):
         return True
     cat = unicodedata.category(ch)
     return bool(cat) and cat[0] in ("L", "N")
+
+
+def public_text(text):
+    """Filter dynamic customer text without normalizing harmless display names."""
+    normalized = unicodedata.normalize("NFKC", text)
+    if not _INTERNAL_TERMS_RE.search(normalized):
+        return text
+    # A replacement may expose a word boundary, e.g. fioSMARTCTL -> fio…
+    while _INTERNAL_TERMS_RE.search(normalized):
+        normalized = _INTERNAL_TERMS_RE.sub("…", normalized)
+    return normalized
 
 
 def sanitize_public_model(raw):
@@ -147,7 +158,7 @@ def build_customer_payload(edition, scope, verdict, devices, checks):
         if cap is not None:
             try:
                 cap = int(cap)
-                if cap < 0:
+                if not 0 <= cap <= 2**63 - 1:
                     cap = None
             except (TypeError, ValueError):
                 cap = None

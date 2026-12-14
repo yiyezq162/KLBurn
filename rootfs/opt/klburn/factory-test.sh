@@ -16,6 +16,8 @@ KLB_ROOT="/opt/klburn"
 # shellcheck source=lib/core.sh
 source "$KLB_ROOT/lib/core.sh"
 [[ -f "$KLB_ROOT/klburn.conf" ]] && source "$KLB_ROOT/klburn.conf"
+# fbterm 父进程在这里等待并退出，子进程后续用 cleanup 接管。
+trap console_quiet_off EXIT
 run_console "$0"
 source "$KLB_ROOT/lib/ui.sh"
 source "$KLB_ROOT/lib/storage.sh"
@@ -44,8 +46,6 @@ cleanup() {
   gpu_monitor_stop 2>/dev/null || true
   turbostat_stop 2>/dev/null || true
   pcie_link_monitor_stop 2>/dev/null || true
-  # 异常退出时也要把内核消息放回控制台，否则收尾菜单那个 shell 是"聋"的
-  console_quiet_off 2>/dev/null || true
   # CPU/内存/GPU 压测现在是并发子 shell（见下面的 BURN_PIDS），
   # 异常退出时把它们也收一遍，避免留下孤儿压测进程。
   #
@@ -59,8 +59,11 @@ cleanup() {
     pkill -P "$p" 2>/dev/null || true
     kill "$p"     2>/dev/null || true
   done
+  console_quiet_off
 }
 trap cleanup EXIT
+# 从首屏保护到报告收尾，保留内核 ring buffer 供复查。
+console_quiet_on
 
 banner full
 _log_raw "[$(ts)] INFO  KLBurn v${KLBURN_VERSION:-?} (git ${GIT_COMMIT:-unknown})  built ${BUILD_DATE:-?}  base ${BASE_OS:-?}"
@@ -453,13 +456,6 @@ if scope_has_stress && (( SCOPE_ABORT == 0 )); then
   refresh_sel_baseline || true
   stress_init
 
-  # 仪表盘是"每 2 秒清屏 + 整屏重画"，前提是只有它一个人在往控制台上写。
-  # 压测子进程的输出早就全部重定向进日志文件了，剩下的写入源就是内核 ——
-  # PCIe AER / EDAC / nvme reset 这类消息会在压测期间随时插进来把面板顶花。
-  # 只压 console 的 loglevel，ring buffer 一个字都不少（dmesg 采集和 OOM
-  # 判定读的都是 ring buffer）。压测全部结束后原样恢复。
-  console_quiet_on
-
   # 逐核频率/温度/功耗的采样。只留档不判定，起不来就当没有（见 stress.sh）。
   turbostat_start
 
@@ -518,9 +514,6 @@ if scope_has_stress && (( SCOPE_ABORT == 0 )); then
   fi
 
   turbostat_stop
-  # 仪表盘到此为止，把内核消息放回控制台 —— 后面复查/出报告阶段本来就是
-  # 正常滚动输出，而且这时候真出了内核错误，现场应该第一时间看见。
-  console_quiet_off
 fi
 
 TEST_END_TS="$(date '+%Y-%m-%d %H:%M:%S')"

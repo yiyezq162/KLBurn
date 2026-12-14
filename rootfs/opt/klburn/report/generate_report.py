@@ -18,12 +18,14 @@ import os
 import re
 import sys
 from collections import OrderedDict, defaultdict
+from functools import partial
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from customer_export import (  # noqa: E402
     build_customer_payload,
     embed_customer_json_script,
     parse_size_bytes,
+    public_text,
     write_customer_json,
 )
 from qr_svg import qr_svg  # noqa: E402
@@ -76,6 +78,11 @@ def E(s):
     return html.escape(str(s))
 
 
+def E_public(s):
+    """仅过滤交付正文，内部报告和日志存证共用原始转义 E。"""
+    return E(public_text(str(s)) if s is not None else None)
+
+
 # 判定文案里用 **这样** 标重点，是给写代码的人看的记号（源码里一眼看得到
 # 哪句是关键）。以前它一路原样进 HTML —— 客户看到的是
 #     这是测试环境的容量限制，**不是内存故障** ——
@@ -88,7 +95,7 @@ _EMPH = re.compile(r"\*\*(.+?)\*\*", re.S)
 
 def E_rich(s):
     """给判定文案用的转义：和 E() 一样安全，另外把 **重点** 渲染成粗体。"""
-    return _EMPH.sub(r"<b>\1</b>", E(s))
+    return _EMPH.sub(r"<b>\1</b>", E_public(s))
 
 
 BOGUS = {
@@ -479,7 +486,7 @@ PALETTE = ["#2f6fd0", "#d9534f", "#5cb85c", "#f0ad4e", "#8e5bd0",
 
 
 def svg_line_chart(series, y_label="", y_suffix="", width=880, height=280,
-                   y_min=None, y_max=None, lang="zh"):
+                   y_min=None, y_max=None, lang="zh", escape=E):
     """
     series: [(label, [数值, ...]), ...]  —— x 轴按采样序号等距
     返回一段 <svg>，纯手写，不依赖任何图表库。
@@ -596,7 +603,7 @@ def svg_line_chart(series, y_label="", y_suffix="", width=880, height=280,
                          % (lx, ly, color))
             parts.append('<text x="%.1f" y="%.1f" class="legend" '
                          'font-size="11" fill="#1e293b" font-family="sans-serif">%s</text>'
-                         % (lx + 14, ly + 9, E(txt)))
+                         % (lx + 14, ly + 9, escape(txt)))
 
     parts.append("</svg>")
     return "".join(parts)
@@ -648,7 +655,7 @@ class Data(object):
         return os.path.join(self.raw, *p)
 
     # ---------- IPMI 传感器 ----------
-    # BMC 传感器表的输出 -> {传感器名(小写): 读数}
+    # BMC 传感器表的输出 -> {传感器名(小写): (读数, 单位)}
     # （说明写成 # 注释而不是 docstring：那条"文案里不许出现工具名"的守卫
     #  用 "[^"]*" 抠字符串，会把三引号 docstring 整块当成一个字符串扫，
     #  里面同时有中文和工具名就误报。见 test-hw-checks.sh 里的说明。）
@@ -658,7 +665,8 @@ class Data(object):
             for line in read_text(self.rawpath("ipmi-sensors.txt")).splitlines():
                 parts = [p.strip() for p in line.split("|")]
                 if len(parts) >= 2 and parts[0]:
-                    d.setdefault(parts[0].lower(), parts[1])
+                    unit = parts[2].lower() if len(parts) >= 3 else ""
+                    d.setdefault(parts[0].lower(), (parts[1], unit))
             self._sensors = d
         return self._sensors
 
@@ -918,23 +926,19 @@ class Data(object):
         比 DMI 的 Status 可信：DMI 的 "Present, Critical" 既可能是没插电源线，
         也可能是模块真坏了，光看它分不出来。
         """
-        pat = re.compile(r"^(psu|ps)_?%s[\s_-]*(vin|ac[_ ]?in|input[_ ]?volt|pin)" % re.escape(str(idx)))
-        for name, val in self.ipmi_sensors().items():
-            if not pat.match(name):
-                continue
-            try:
-                return "正常" if float(val) > 1 else "未接入"
-            except ValueError:
-                return "未接入"      # na / no reading = 这个模块没在工作
-        pat_out = re.compile(r"^(psu|ps)_?%s[\s_-]*(pout|out)" % re.escape(str(idx)))
-        for name, val in self.ipmi_sensors().items():
-            if not pat_out.match(name):
-                continue
-            try:
-                if float(val) > 1:
-                    return "正常"
-            except ValueError:
-                pass
+        prefix = r"^psu?_?\s*%s[\s_-]*" % re.escape(str(idx))
+        voltage = r"(vin|ac[_ ]?in|input[_ ]?volt)"
+        for kind in (voltage, r"(pin|input[_ ]?powe|ac[_ ]?in)"):
+            pat = re.compile(prefix + kind)
+            for name, (val, unit) in self.ipmi_sensors().items():
+                if not pat.match(name):
+                    continue
+                if kind == voltage and (unit in ("watts", "amps") or re.search(r"pwr|pow|watt|curr", name)):
+                    continue
+                try:
+                    return "正常" if float(val) > 1 else "未接入"
+                except ValueError:
+                    return "未接入"      # na / no reading = 这个模块没在工作
         return None
 
     def psu_ac_state_sdr(self, idx):
@@ -969,8 +973,24 @@ class Data(object):
 
     def psu_ac_state_any(self, idx):
         """数值传感器优先（那是直接量出来的），读不到才退到离散量。"""
+        if idx is None:
+            return None
         v = self.psu_ac_state(idx)
-        return v if v is not None else self.psu_ac_state_sdr(idx)
+        if v is None:
+            v = self.psu_ac_state_sdr(idx)
+        if v is not None:
+            return v
+        # 输出负载只能补缺，不能盖过明确的交流输入丢失事件。
+        pat_out = re.compile(r"^(psu|ps)_?\s*%s[\s_-]*(pout|out)" % re.escape(str(idx)))
+        for name, (val, _) in self.ipmi_sensors().items():
+            if not pat_out.match(name):
+                continue
+            try:
+                if float(val) > 1:
+                    return "正常"
+            except ValueError:
+                pass
+        return None
 
     # 空的电源位，BIOS 照样报 `Present, OK` —— 6530 那台的 PSU4 就是：
     # 厂商/型号/序列号全是 "To Be Filled By O.E.M."、额定功率 0 W，状态却写着在位。
@@ -1068,13 +1088,25 @@ class Data(object):
     def psus(self):
         out = []
         fru_by_num = self._psu_fru_by_slot()
-        seen_nums = set()
-        for i, b in enumerate(dmi_blocks(self.dmi, "System Power Supply"), 1):
+        # 与 collect.sh 的 psu_slot_list 一致，型号中的数字不能当槽位编号。
+        slots = []
+        for b in dmi_blocks(self.dmi, "System Power Supply"):
             p = b["props"]
-            loc = clean(p.get("Location")) or clean(p.get("Name")) or ("PSU%d" % i)
-            m = re.search(r"\d+", loc)
-            idx_key = m.group(0) if m else str(i)
-            seen_nums.add(idx_key)
+            loc = clean(p.get("Location"))
+            m = re.search(r"[0-9]+", loc or "")
+            slots.append((p, loc, m.group(0) if m else None))
+        reserved = {idx for _, _, idx in slots if idx is not None}
+        bmc = {}
+        for name in [*self.ipmi_sensors(), *read_text(self.rawpath("ipmi-sdr.txt")).splitlines()]:
+            match = re.match(r"^\s*psu?_?\s*([0-9]+)", name, re.I)
+            if match:
+                bmc.setdefault(int(match[1]), match[1])
+        available = (bmc[n] for n in sorted(bmc) if bmc[n] not in reserved)
+        for p, loc, idx_key in slots:
+            if idx_key is None:
+                idx_key = next(available, None)
+            if not loc and idx_key is not None:
+                loc = "PSU%s" % idx_key
             fru = fru_by_num.get(idx_key) or {}
             # 幽灵槽位不列 —— 但 BMC 读到这一路进电或 FRU 有身份时它就不是幽灵
             has_fru_id = any(clean(fru.get(k)) for k in ("manufacturer", "model", "part", "serial"))
@@ -2048,29 +2080,29 @@ class Data(object):
 CSS = R1_CSS
 
 
-def table(rows, empty_note="未安装", lang="zh"):
+def table(rows, empty_note="未安装", lang="zh", *, escape=E):
     """rows: [OrderedDict, ...] -> HTML 表格。空则给一句说明。"""
     if not rows:
         if lang == "en" and empty_note == "未安装":
             empty_note = "Not installed"
-        return '<p class="muted">%s</p>' % E(empty_note)
+        return '<p class="muted">%s</p>' % escape(empty_note)
     cols = list(rows[0].keys())
     out = ['<div class="tablewrap"><table><thead><tr>']
-    out += ["<th>%s</th>" % E(translate_key(c, lang)) for c in cols]
+    out += ["<th>%s</th>" % escape(translate_key(c, lang)) for c in cols]
     out.append("</tr></thead><tbody>")
     for r in rows:
         out.append("<tr>")
         for c in cols:
-            out.append("<td>%s</td>" % E(translate_val(r.get(c), lang)))
+            out.append("<td>%s</td>" % escape(translate_val(r.get(c), lang)))
         out.append("</tr>")
     out.append("</tbody></table></div>")
     return "".join(out)
 
 
-def kv_block(d, lang="zh"):
+def kv_block(d, lang="zh", *, escape=E):
     items = [
         '<div><b>%s</b><span>%s</span></div>'
-        % (E(translate_key(k, lang)), E(translate_val(v, lang)))
+        % (escape(translate_key(k, lang)), escape(translate_val(v, lang)))
         for k, v in d.items()
     ]
     return '<div class="kv">%s</div>' % "".join(items)
@@ -2169,6 +2201,11 @@ def build_customer_report(data, overall, no_results, scope_missing, target_burn_
 
 def build_html(data, lang="zh", return_customer=False):
     lang = normalize_lang(lang)
+    # 只对本份交付报告应用禁词规则，保留内部报告共用函数的原始行为。
+    E = E_public
+    public_table = partial(table, lang=lang, escape=E)
+    public_kv_block = partial(kv_block, lang=lang, escape=E)
+    public_chart = partial(svg_line_chart, lang=lang, escape=E)
     en = (lang == "en")
     meta = data.meta
     results = data.results
@@ -2794,11 +2831,11 @@ def build_html(data, lang="zh", return_customer=False):
         return "<h3>1.%d %s</h3>" % (inv_no[0], (title_en or title_zh) if en else title_zh)
 
     A(INV("整机", "System"))
-    A(kv_block(sysinfo, lang=lang))
+    A(public_kv_block(sysinfo))
 
     A(INV("CPU", "CPU"))
     cpus = data.cpus()
-    A(table(cpus, "No CPU information detected" if en else "未检测到 CPU 信息", lang=lang))
+    A(public_table(cpus, "No CPU information detected" if en else "未检测到 CPU 信息"))
     cs = data.cpu_summary()
     pwr_lim = data.cpu_power_limit_text(lang=lang)
     if (cs or pwr_lim) and cpu_detail:
@@ -2815,7 +2852,7 @@ def build_html(data, lang="zh", return_customer=False):
             cpu_kv["虚拟化"] = cs.get("Virtualization")
         if pwr_lim:
             cpu_kv["功耗上限"] = pwr_lim
-        A(kv_block(cpu_kv, lang=lang))
+        A(public_kv_block(cpu_kv))
 
     A(INV("内存", "Memory"))
     dimms = data.dimms()
@@ -2829,12 +2866,12 @@ def build_html(data, lang="zh", return_customer=False):
               "每条的厂商 / 颗粒型号 / 序列号如下，可逐条核对品牌与规格是否一致。</p>"
               % (len(dimms), data.dimm_slots_total()))
     if installed_mb and visible_mb:
-        A(kv_block(OrderedDict([
+        A(public_kv_block(OrderedDict([
             ("装机容量", ("%d GB (%d modules)" if en else "%d GB（%d 条）") % (installed_mb // 1024, len(dimms))),
             ("系统识别容量", "%d GB" % (visible_mb // 1024)),
-        ]), lang=lang))
+        ])))
     if mem_detail:
-        A(table(dimms, "No memory module details detected" if en else "未检测到内存条信息", lang=lang))
+        A(public_table(dimms, "No memory module details detected" if en else "未检测到内存条信息"))
 
     if show_disk_inv:
         A(INV("硬盘", "Storage Drives"))
@@ -2848,10 +2885,10 @@ def build_html(data, lang="zh", return_customer=False):
             if data.raid_pd_keys() and not en:
                 A('<p class="sub">标注为「阵列卡 PD<i>n</i>」的是接在阵列卡后面的物理盘 —— '
                   "它们在操作系统里看不到独立的盘符，这里的信息是通过阵列卡逐块读取的。</p>")
-        A(table(disks, "No local drives detected" if en else "未检测到本机硬盘", lang=lang))
+        A(public_table(disks, "No local drives detected" if en else "未检测到本机硬盘"))
 
         A(INV("阵列卡", "RAID / HBA Controllers"))
-        A(table(data.raid(), "No RAID controller installed" if en else "未安装阵列卡", lang=lang))
+        A(public_table(data.raid(), "No RAID controller installed" if en else "未安装阵列卡"))
 
     if show_nic_inv:
         A(INV("网卡", "Network Interfaces"))
@@ -2866,13 +2903,13 @@ def build_html(data, lang="zh", return_customer=False):
                     A('<p class="sub">表中标注「不参与判定」的是本机管理控制器（BMC）'
                       "在操作系统里注册的虚拟网口，它是管理通道、不是这台机器对外的网口，"
                       "本身不接网线也拿不到网关，因此不计入网口数量、也不参与任何判定。</p>")
-        A(table(nics, "No physical network interfaces detected" if en else "未检测到物理网卡", lang=lang))
+        A(public_table(nics, "No physical network interfaces detected" if en else "未检测到物理网卡"))
 
     if show_gpu_inv:
         A(INV("GPU 显卡", "GPUs"))
         gpus = data.gpus()
         if gpus:
-            A(table(gpus, lang=lang))
+            A(public_table(gpus))
         else:
             A('<p class="muted">%s</p>' % ("No discrete GPU installed" if en else "未安装独立显卡"))
 
@@ -2880,7 +2917,7 @@ def build_html(data, lang="zh", return_customer=False):
     if show_psu_inv:
         A(INV("电源", "Power Supplies"))
         psus = data.psus()
-        A(table(psus, "Not reported by BIOS" if en else "BIOS 未上报", lang=lang))
+        A(public_table(psus, "Not reported by BIOS" if en else "BIOS 未上报"))
     if any(not any(p.get(k) for k in ("厂商", "型号", "序列号", "额定功率"))
            for p in psus):
         if en:
@@ -2913,8 +2950,8 @@ def build_html(data, lang="zh", return_customer=False):
         return [m for m in data.metrics if m.get("group") == group]
 
     def metric_kv(group):
-        return kv_block(OrderedDict(
-            (metric_key_cn(m.get("key")), m.get("value")) for m in metrics_of(group)), lang=lang)
+        return public_kv_block(OrderedDict(
+            (metric_key_cn(m.get("key")), m.get("value")) for m in metrics_of(group)))
 
     def metric_table(group, col="项目"):
         """把一组零散数值排成两列表格。
@@ -2922,9 +2959,9 @@ def build_html(data, lang="zh", return_customer=False):
         值长的时候（内存两种颗粒型号并排、网卡型号加一长串固件版本）
         kv_block 那个网格会折得很难看 —— 表格反而稳。
         """
-        return table([OrderedDict([(col, metric_key_cn(m.get("key"))),
+        return public_table([OrderedDict([(col, metric_key_cn(m.get("key"))),
                                    ("实测值", m.get("value"))])
-                      for m in metrics_of(group)], lang=lang)
+                      for m in metrics_of(group)])
 
     # 这里以前还有一个 metric_value(key)：按 key 去 bench 组里捞一个数。
     # 它唯一的调用点是那张"实测数值汇总"表，表删掉之后函数留在了原地 ——
@@ -2994,7 +3031,7 @@ def build_html(data, lang="zh", return_customer=False):
             else:
                 A('<p class="sub">同一批次的机器，这张表应当逐行一致。'
                   "本表只汇总本机实测到的版本号，不做批次间比对。</p>")
-            A(table(fwrows, lang=lang))
+            A(public_table(fwrows))
 
     bench_disk = data.bench_disk_rows()
     bench_shown = bool(bench_rows or bench_disk)
@@ -3031,7 +3068,7 @@ def build_html(data, lang="zh", return_customer=False):
                 A('<p class="sub">128KB 大块%s，逐块单独测量。%s'
                   "「测试口径」一列是本次实际使用的参数，格式为"
                   "「引擎_方向_块大小_队列深度_线程数」。</p>" % (way, safety))
-            A(table(bench_disk, lang=lang))
+            A(public_table(bench_disk))
 
     budget = meta.get("budget") or {}
 
@@ -3063,7 +3100,7 @@ def build_html(data, lang="zh", return_customer=False):
                 dur[label_en if en else label_zh] = fmt_dur(budget.get(key))
         if bsec("bench_secs") > 0:
             dur["Benchmark Duration" if en else "性能基准耗时"] = fmt_dur(budget.get("bench_secs"))
-        A(kv_block(dur, lang=lang))
+        A(public_kv_block(dur))
 
         conc = [n for n, k in (("CPU", "cpu_secs"), ("Memory" if en else "内存", "mem_secs"), ("GPU", "gpu_secs"))
                 if bsec(k) > 0]
@@ -3107,11 +3144,11 @@ def build_html(data, lang="zh", return_customer=False):
             if not en:
                 A('<p class="sub">多路机器上一颗温度明显高于另一颗，通常是散热器安装'
                   "或风道的问题，而不是 CPU 本身有毛病。以下为压测全程的逐颗读数。</p>")
-            A(table([OrderedDict([
+            A(public_table([OrderedDict([
                 ("物理 CPU", "第 %d 颗" % (int(k) + 1)),
                 ("峰值温度", "%d°C" % max(v)),
                 ("平均温度", "%d°C" % round(sum(v) / len(v))),
-            ]) for k, v in sorted(pkg.items(), key=lambda kv: int(kv[0]))], lang=lang))
+            ]) for k, v in sorted(pkg.items(), key=lambda kv: int(kv[0]))]))
             if len(pkg) > 1:
                 A(svg_line_chart(
                     [(("CPU %d" if en else "第 %d 颗") % (int(k) + 1), v)
@@ -3126,7 +3163,7 @@ def build_html(data, lang="zh", return_customer=False):
                 A('<p class="sub">ECC 是内存的纠错机制。<b>可纠正错误</b>已被硬件自动纠正、'
                   "数据没有出错；<b>不可纠正错误</b>才是必须更换的信号。"
                   "本表列出压测前后每一条内存的计数，便于定位是哪一条。</p>")
-            A(table(ecc, lang=lang))
+            A(public_table(ecc))
 
     if scope == "gpu":
         gs_detail = data.gpu_series()
@@ -3143,9 +3180,9 @@ def build_html(data, lang="zh", return_customer=False):
                   "这里<b>只如实报出读数，不做合格与否的判断</b>——"
                   "不同型号的显卡满载频率差别很大，请对照该型号的规格核对。</p>")
             if clocks:
-                A(svg_line_chart(clocks, y_label="MHz", y_suffix="MHz", lang=lang))
+                A(public_chart(clocks, y_label="MHz", y_suffix="MHz"))
             if fans:
-                A(svg_line_chart(fans, y_label="%", y_suffix="%", lang=lang))
+                A(public_chart(fans, y_label="%", y_suffix="%"))
 
     if scope == "disk":
         sm = data.smart_delta_rows()
@@ -3156,7 +3193,7 @@ def build_html(data, lang="zh", return_customer=False):
                   "<b>数值没有变化说明这一轮压测没有引入新的坏道</b>；"
                   "「—」表示该型号的盘不提供这一项。"
                   "本表只列参与判定的项目。</p>")
-            A(table(sm, lang=lang))
+            A(public_table(sm))
 
     def thr(key, default):
         try:
@@ -3246,13 +3283,13 @@ def build_html(data, lang="zh", return_customer=False):
                   '（告警线 %s°C，判故障线 %s°C%s）</p>'
                   % (len(card_means), all_card_avg, E(top_idx), top_temp,
                      GPU_TEMP_WARN, GPU_TEMP_FAIL, gpu_thr_src))
-        A(svg_line_chart(temp_series, y_label="°C", y_suffix="°C", lang=lang))
+        A(public_chart(temp_series, y_label="°C", y_suffix="°C"))
         if peak_p:
             if en:
                 A('<p class="sub">Per-GPU Peak Power: %s</p>' % E(", ".join(peak_p)))
             else:
                 A('<p class="sub">逐卡功耗峰值：%s</p>' % E("、".join(peak_p)))
-        A(svg_line_chart(power_series, y_label="W", y_suffix="W", lang=lang))
+        A(public_chart(power_series, y_label="W", y_suffix="W"))
         if en:
             A('<p class="sub">5s sampling from GPU driver telemetry; missed samples are not backfilled.</p>')
         else:
@@ -3262,7 +3299,7 @@ def build_html(data, lang="zh", return_customer=False):
     fio = data.fio_results()
     if fio:
         A(SUB("硬盘性能数据", "Disk Stress Throughput"))
-        A(table(fio, lang=lang))
+        A(public_table(fio))
 
     INTERNAL_ONLY_METRICS = {
         ("cpu", "失败压测项"), ("mem", "测试工具"),
@@ -3301,7 +3338,7 @@ def build_html(data, lang="zh", return_customer=False):
                     ("指标", metric_key_cn(it.get("key"))),
                     ("数值", it.get("value")),
                 ]))
-        A(table(rows, lang=lang))
+        A(public_table(rows))
 
     A(SEC("原始日志", "Raw Telemetry Logs"))
     A('<p class="sub">%s</p>' % (
@@ -3361,7 +3398,7 @@ def build_html(data, lang="zh", return_customer=False):
     A(embed_customer_json_script(customer_payload))
 
     html_lang = "en" if en else "zh-CN"
-    doc_title = ("Factory Test Report %s" if en else "出厂测试报告 %s") % html.escape(str(serial))
+    doc_title = ("Factory Test Report %s" if en else "出厂测试报告 %s") % E(serial)
     doc = ('<!DOCTYPE html><html lang="%s"><head><meta charset="utf-8">'
            '<meta name="viewport" content="width=device-width,initial-scale=1">'
            "<title>%s</title><style>%s</style></head><body>%s</body></html>"

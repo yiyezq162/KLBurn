@@ -305,7 +305,9 @@ menu_pick() {
 maintenance_shell() {
   printf '  %s\n' "$(ui_t shell_hint_1)"
   printf '  %s\n' "$(ui_t shell_hint_2)"
+  console_quiet_off
   /bin/bash -i || true
+  console_quiet_on
 }
 
 _select_scope_cjk_rows() {
@@ -1476,20 +1478,6 @@ sys.stdout.write("".join(buf))
 
 screen_home() { printf '\033[H'; }
 screen_end()  { printf '\033[J'; }
-
-# ---------------------------------------------------------------- 掐掉别的写入源
-_PRINTK_SAVED=""
-console_quiet_on() {
-  [[ -r /proc/sys/kernel/printk ]] || return 0
-  _PRINTK_SAVED="$(awk '{print $1}' /proc/sys/kernel/printk 2>/dev/null)"
-  [[ "$_PRINTK_SAVED" =~ ^[0-9]+$ ]] || { _PRINTK_SAVED=""; return 0; }
-  dmesg -n 1 >/dev/null 2>&1 || true
-}
-console_quiet_off() {
-  [[ -n "$_PRINTK_SAVED" ]] || return 0
-  dmesg -n "$_PRINTK_SAVED" >/dev/null 2>&1 || true
-  _PRINTK_SAVED=""
-}
 
 # ---------------------------------------------------------------- 数据源
 gpu_status_rows() {
@@ -3255,19 +3243,14 @@ cfg_platform_body() {
 
   local bmc="not detected"
   [[ "${IPMI_OK:-0}" == "1" ]] && bmc="present (IPMI)"
-  local psus=() line total=0 live=0 seq=0 loc st real n ac
-  while IFS= read -r line; do [[ -n "$line" ]] && psus+=("$line"); done < <(dmi_psu_list "$raw/dmidecode-psu.txt")
-  for line in "${psus[@]:-}"; do
-    [[ -n "$line" ]] || continue
-    seq=$(( seq + 1 ))
-    loc="${line%%|*}"; st="${line#*|}"; real="${line##*|}"; st="${st%%|*}"
-    n="$(printf '%s' "$loc" | grep -oE '[0-9]+' | head -1)"; [[ -n "$n" ]] || n="$seq"
+  local total=0 live=0 st real n ac
+  while IFS='|' read -r n _ st real; do
     psu_is_real "$real" "$n" "$raw/ipmi-sensors.txt" "$raw/ipmi-sdr.txt" || continue
     [[ "$st" == *"Present"* && "$st" != *"Not Present"* ]] || continue
     total=$(( total + 1 ))
     ac="$(psu_ac_state_any "$n" "$raw/ipmi-sensors.txt" "$raw/ipmi-sdr.txt")"
     [[ "$ac" == "present" ]] && live=$(( live + 1 ))
-  done
+  done < <(psu_slot_list "$raw")
   if (( total > 0 )); then
     printf '  BMC          %-20s PSU  %d/%d present, %d with AC input\n' \
       "$bmc" "$total" "$total" "$live"

@@ -247,7 +247,7 @@ cat > "$TMP/grub.cfg" <<'EOF'
 set timeout=30
 set default=0
 menuentry "Try or Install Ubuntu Server" {
-	linux	/casper/vmlinuz  ---
+	linux	/casper/vmlinuz console=ttyS0,115200 loglevel=7 ---
 	initrd	/casper/initrd
 }
 menuentry "Ubuntu Server with the HWE kernel" {
@@ -264,7 +264,8 @@ menuentry "Memory test (memtest86+, KLBURN-MEMTEST)" {
 	fi
 }
 EOF
-python3 "$PG" --cfg "$TMP/grub.cfg" --args "consoleblank=0" \
+boot_args="$(sed -n 's/^KERNEL_ARGS="\(.*\)"$/\1/p' "$ROOT/build/build-iso.sh")"
+python3 "$PG" --cfg "$TMP/grub.cfg" --args "$boot_args" \
   --title "KLBurn Factory Test v9.9.9" --drop "HWE kernel" --timeout 5 \
   --append-entry "$TMP/mt.cfg" --append-marker KLBURN-MEMTEST >/dev/null 2>&1
 check "追加之后仍然只有两条菜单项（HWE 那条被删掉了）" "2" \
@@ -278,13 +279,15 @@ has "$TMP/grub.cfg" "consoleblank=0" "内核参数照常打上"
 check "default 仍然是 0" "1" "$(grep -c '^set default=0' "$TMP/grub.cfg")"
 # 幂等：构建脚本会对 grub.cfg 和 loopback.cfg 各跑一次，增量构建还会再跑，
 # 重复执行不许越加越多
-python3 "$PG" --cfg "$TMP/grub.cfg" --args "consoleblank=0" \
+python3 "$PG" --cfg "$TMP/grub.cfg" --args "$boot_args" \
   --title "KLBurn Factory Test v9.9.9" --drop "HWE kernel" --timeout 5 \
   --append-entry "$TMP/mt.cfg" --append-marker KLBURN-MEMTEST >/dev/null 2>&1
 check "重复执行不许越加越多（增量构建会再跑一遍）" "1" \
       "$(grep -c 'KLBURN-MEMTEST' "$TMP/grub.cfg")"
 check "重复执行之后第一条还是我们的" "1" \
       "$(grep -m1 '^menuentry' "$TMP/grub.cfg" | grep -c 'KLBurn Factory Test')"
+check "静音参数在 --- 前，保留串口 console" "1" \
+      "$(grep -cE 'quiet loglevel=1 systemd.show_status=false +console=ttyS0,115200 +---' "$TMP/grub.cfg" || true)"
 # 大括号要配对，否则 GRUB 直接进不了菜单 —— 那就是一张砖
 check "大括号配平（不配平的话 GRUB 连菜单都进不去）" "yes" \
       "$(awk '{o+=gsub(/{/,"{"); c+=gsub(/}/,"}")} END{print (o==c)?"yes":"no"}' "$TMP/grub.cfg")"

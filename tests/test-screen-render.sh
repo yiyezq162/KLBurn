@@ -370,6 +370,12 @@ check "PLATFORM 段：阵列卡型号 + 固件版本" "1" \
 check "PLATFORM 段：只有一路进电时如实写 1（不写 2）" "1" \
       "$(cfg_platform_body "$RAW_DIR" | grep -c 'PSU  2/2 present, 1 with AC input' || true)"
 
+mkdir "$TMP/zero-slots"
+sed 's/Location: PSU[12]/Location: Default string/' "$RAW_DIR/dmidecode-psu.txt" > "$TMP/zero-slots/dmidecode-psu.txt"
+printf 'PSU0_Vin | 220 | Volts | ok\nPSU1_Vin | 220 | Volts | ok\n' > "$TMP/zero-slots/ipmi-sensors.txt"
+check "配置屏按 PSU0/1 核对两路供电" "1" \
+      "$(cfg_platform_body "$TMP/zero-slots" | grep -c 'PSU  2/2 present, 2 with AC input' || true)"
+
 # ---- 缺硬件时整块不画 ----
 rm -f "$RAW_DIR/deep/nvidia-inventory.csv"
 check "没有显卡时 GPU 段一行都不产出" "0" "$(cfg_gpu_body "$RAW_DIR" | grep -c . || true)"
@@ -440,12 +446,60 @@ BOXDRAW=$(( $(LC_ALL=C grep -c $'\xe2\x94' <<< "$ASCII_PRIMS" || true) \
           + $(LC_ALL=C grep -c $'\xe2\x96' <<< "$ASCII_PRIMS" || true) ))
 check "ASCII 回退模式下不输出 Unicode 制表符/块字符（BMC KVM 安全）" "0" "$BOXDRAW"
 
-# 仪表盘的前提：压测期间没有别人往控制台写。
+# 整个流程共用一对开关。中途恢复会让内核日志盖住基准或报告屏。
 FT="$ROOT/rootfs/opt/klburn/factory-test.sh"
-check "factory-test.sh 进压测前要把内核消息压下去（不算注释）" "1" \
-      "$(grep -n 'console_quiet_on' "$FT" | grep -vE '^[0-9]+:[[:space:]]*#' | grep -c . || true)"
-check "压测结束和异常退出都要恢复（cleanup 里也有一处）" "2" \
-      "$(grep -n 'console_quiet_off' "$FT" | grep -vE '^[0-9]+:[[:space:]]*#' | grep -c . || true)"
+check "两版首屏前静音、仅退出时恢复，调试 shell 临时恢复" "OK" \
+  "$(python3 - "$LIB" <<'PY'
+from pathlib import Path
+import re, sys
+lib = Path(sys.argv[1])
+for entry in ("factory-test.sh", "memtest.sh"):
+    src = (lib.parent / entry).read_text()
+    assert re.findall(r"^\s*console_quiet_(on|off)\b", src, re.M) == ["off", "on"]
+    assert src.index("trap console_quiet_off EXIT") < src.index('run_console "$0"')
+    assert src.index("cleanup() {") < src.index("\n  console_quiet_off") < src.index(
+        "trap cleanup EXIT") < src.index("console_quiet_on") < src.index("\nbanner ")
+console = (lib / "core.sh").read_text().split("run_console() {", 1)[1]
+assert console.index("ttyS") < console.index("console_quiet_on") < console.index(
+    r"printf '\033[2J\033[3J\033[H'") < console.index('"${KLB_FBTERM_CMD[@]}"')
+shell = (lib / "ui.sh").read_text().split("maintenance_shell() {", 1)[1].split("\n}", 1)[0]
+assert shell.index("console_quiet_off") < shell.index("/bin/bash -i") < shell.index("console_quiet_on")
+print("OK")
+PY
+)"
+check "fbterm 子进程重复静音也不会覆盖原级别，退出只恢复一次" "-n 6" \
+  "$(KLB_FB_PRINTK=6; source "$LIB/core.sh"
+     dmesg() { echo "$*" >> "$TMP/printk"; }
+     console_quiet_on; console_quiet_off; console_quiet_off
+     cat "$TMP/printk")"
+# 用假 printk 文件、假 dmesg 和子进程模拟 fbterm，跳过机器本身的 VT 检查。
+printf '6 4 1 7\n' > "$TMP/level"
+sed -e "s|/proc/sys/kernel/printk|$TMP/level|g" \
+    -e '/^  \[\[ -r \/sys\/class\/tty\/console\/active /,/^  \[\[ "\$terminal" =~ /c\  terminal=/dev/tty1' \
+    "$LIB/core.sh" > "$TMP/console.sh"
+check "原生控制台 exec 重跑后仍恢复最初级别并清除保存值" $'-n 1\n-n 6' \
+  "$(source "$TMP/console.sh"
+     dmesg() { echo "$*" >> "$TMP/rerun"; }
+     export -f dmesg
+     export TMP
+     console_quiet_on
+     exec bash -c 'source "$TMP/console.sh"; console_quiet_on; console_quiet_off
+       [[ ! -v KLB_FB_PRINTK ]] && cat "$TMP/rerun"')"
+for entry in factory-test.sh memtest.sh; do
+  (
+    source "$TMP/console.sh"
+    dmesg() { echo "$*" >> "$TMP/$entry.printk"; }
+    KLB_FBTERM_CMD=(bash -c '[[ "$KLB_FB_PRINTK" == 6 ]] || exit 3
+      : > "$KLB_FB_MARKER"; exit 42')
+    sed -n '/^trap console_quiet_off EXIT$/p' "$LIB/../$entry" > "$TMP/parent-trap.sh"
+    source "$TMP/parent-trap.sh"
+    run_console "$entry"
+  ) > "$TMP/vt"
+  check "$entry 的 fbterm 子进程异常退出保留退出码" "42" "$?"
+  check "$entry 的父进程兜底恢复 printk" $'-n 1\n-n 6' "$(<"$TMP/$entry.printk")"
+done
+check "systemd 启动状态不覆盖现场界面" $'[Manager]\nShowStatus=no' \
+      "$(<"$ROOT/rootfs/etc/systemd/system.conf.d/10-quiet.conf")"
 # ⚠️ 别锚在行首：1.9.7 起这一句被包进了 `if (( SCOPE_ABORT == 0 )); then`
 #    （范围里的部件不在这台机器上时连这一屏也跳过），缩进了两格。
 #    `^config_review` 会说"现场那一屏凭空消失了"—— 一个不存在的问题。

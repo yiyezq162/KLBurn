@@ -227,6 +227,19 @@ MUTATIONS=(
 "pcie-width-needs-load${S}宽度也要「加载过」才判（宽度训练一次就定死，豁免它 = 放过真的只跑到 x8 的卡）${S}test-hw-checks${S}$RT/lib/collect.sh${S}mut_pcie_width_needs_load"
 "psu-noac-exempts-all${S}电源没进电的豁免扩大到所有 0 读数（一颗停转的机箱风扇会被顺手放过）${S}test-hw-checks${S}$RT/lib/verify.sh${S}mut_psu_noac_exempts_all"
 "sensors-state-all-scopes${S}整机部件传感器又进单项专测的结论（内存专测报告顶上挂一条没插线的 PSU）${S}test-hw-checks${S}$RT/lib/core.sh${S}mut_sensors_state_all_scopes"
+"psu-zero-based${S}DMI 缺编号时漏掉 PSU0${S}test-hw-checks${S}$RT/lib/collect.sh${S}mut_psu_zero_based"
+"psu-reserve-id${S}混排槽位重复使用显式编号${S}test-hw-checks${S}$RT/lib/collect.sh${S}mut_psu_reserve_id"
+"psu-power-first${S}备用电源的 0W 盖过正常输入电压${S}test-hw-checks${S}$RT/lib/collect.sh${S}mut_psu_power_first"
+"bmc-load-upper${S}功率或电流误用厂商负载上限${S}test-hw-checks${S}$RT/lib/verify.sh${S}mut_bmc_load_upper"
+"bmc-load-cross${S}错误负载上限连带撤销临界下限${S}test-hw-checks${S}$RT/lib/verify.sh${S}mut_bmc_load_cross"
+"bmc-status-lost${S}限值失效后漏掉控制器告警${S}test-hw-checks${S}$RT/lib/verify.sh${S}mut_bmc_status_lost"
+"bmc-load-status${S}无有效限值的负载被控制器状态误判${S}test-hw-checks${S}$RT/lib/verify.sh${S}mut_bmc_load_status"
+"bmc-inverted-upper${S}上限倒置仍按临界值判故障${S}test-hw-checks${S}$RT/lib/verify.sh${S}mut_bmc_inverted_upper"
+"console-late-quiet${S}整机首屏和基准阶段失去内核静音保护${S}test-screen-render${S}$RT/factory-test.sh${S}mut_console_late_quiet"
+"console-lost-level${S}重跑丢失原有日志级别${S}test-screen-render${S}$RT/lib/core.sh${S}mut_console_lost_level"
+"console-lost-trap${S}fbterm 异常退出后父进程不恢复日志级别${S}test-screen-render${S}$RT/memtest.sh${S}mut_console_lost_trap"
+"customer-gpu-legend${S}客户图例带出内部工具名${S}test-report-render${S}$RT/report/generate_report.py${S}mut_customer_gpu_legend"
+"customer-text-once${S}替换后产生新禁词${S}test-report-render${S}$RT/report/customer_export.py${S}mut_customer_text_once"
 )
 
 # ================================================================
@@ -1499,6 +1512,52 @@ mut_psu_noac_exempts_all() {
   replace_line "$RT/lib/verify.sh" \
     '      if (lvl == "zero" && on_noac_psu(name)) lvl = "noac"' \
     '      if (lvl == "zero") lvl = "noac"'
+}
+
+mut_psu_zero_based() {
+  replace_line "$RT/lib/collect.sh" '|| available+=("$n")' \
+    '    [[ "$n" == 0 || -n "${reserved[$n]:-}" ]] || available+=("$n")'
+}
+mut_psu_reserve_id() {
+  replace_line "$RT/lib/collect.sh" '|| available+=("$n")' '    available+=("$n")'
+}
+mut_psu_power_first() {
+  replace_line "$RT/lib/collect.sh" '  for kind in ' \
+    "  for kind in '(Pin|Input[_ ]?Powe)' '(Vin|AC[_ ]?In|Input[_ ]?Volt)'; do"
+}
+mut_bmc_load_upper() {
+  delete_line "$RT/lib/verify.sh" 'if (load) hi_w = hi_c = ""'
+}
+mut_bmc_load_cross() {
+  delete_line "$RT/lib/verify.sh" 'if (load) hi_w = hi_c = ""' || return
+  replace_line "$RT/lib/verify.sh" 'if (cw || ww) hi_w = ""' \
+    '      if (cw || ww) hi_w = ""; if (load) hi_w = hi_c = ""'
+}
+mut_bmc_status_lost() {
+  replace_exact_line "$RT/lib/verify.sh" '        if (load) next' '        next'
+}
+mut_bmc_load_status() {
+  delete_line "$RT/lib/verify.sh" '        if (load) next'
+}
+mut_bmc_inverted_upper() {
+  delete_line "$RT/lib/verify.sh" 'hi_w > hi_c) hi_w = hi_c = ""'
+}
+mut_console_late_quiet() {
+  delete_line "$RT/factory-test.sh" 'console_quiet_on'
+}
+mut_console_lost_level() {
+  delete_line "$RT/lib/core.sh" '  export KLB_FB_PRINTK'
+}
+mut_console_lost_trap() {
+  delete_line "$RT/memtest.sh" 'trap console_quiet_off EXIT'
+}
+mut_customer_gpu_legend() {
+  replace_line "$RT/report/generate_report.py" '    public_chart = partial(' \
+    '    public_chart = partial(svg_line_chart, lang=lang)'
+}
+mut_customer_text_once() {
+  replace_line "$RT/report/customer_export.py" '    while _INTERNAL_TERMS_RE.search(normalized):' \
+    '    if _INTERNAL_TERMS_RE.search(normalized):'
 }
 
 # 整机部件传感器（风扇 / 电压 / 电源）又回到每个范围都判。

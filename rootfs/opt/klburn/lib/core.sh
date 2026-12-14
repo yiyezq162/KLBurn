@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # KLBurn 运行时核心：全局路径、日志、结果记录
 #
-# 原生文本控制台保持英文；仅破坏性硬盘确认在专用 fbterm 中显示双语。
+# 中文界面在 fbterm 中运行，串口和原生文本控制台保持英文。
 
 # ---------------------------------------------------------------- 常量
 KLB_ROOT="/opt/klburn"
@@ -184,7 +184,7 @@ result_add() {
   mkdir -p "$RUN_DIR"
   if [[ -f "$RUN_DIR/run_manifest.json" ]]; then
     python3 -I "${BASH_SOURCE[0]%/*}/run_state.py" result "$RUN_DIR" \
-      "$id" "$name" "$status" "$detail" "$ref" "$origin" "$(ts)" "${7:-}" || return 1
+      "$id" "$name" "$status" "$detail" "$ref" "$origin" "$(ts)" "${7:-}" 2>>"$MAIN_LOG" || return 1
   else
     jq -cn \
       --arg id "$id" --arg name "$name" --arg status "$status" \
@@ -928,7 +928,7 @@ run_identity() {
   fi
 }
 
-run_state() { python3 -I "${KLB_ROOT}/lib/run_state.py" "$1" "$RUN_DIR" "${@:2}"; }
+run_state() { python3 -I "${KLB_ROOT}/lib/run_state.py" "$1" "$RUN_DIR" "${@:2}" 2>>"$MAIN_LOG"; }
 
 run_begin() {
   run_state init "$CLIENT_RUN_ID" "${KLBURN_EDITION:-full}" "$1" "$CLOCK_QUALITY" "${PLATFORM_BUILD_ID:-}" "$$" || return 1
@@ -974,6 +974,22 @@ report_saved_line() {
   fi
 }
 
+# ---------------------------------------------------------------- 掐掉别的写入源
+# fbterm 子进程及菜单 exec 重跑都沿用底层 VT 静音前的级别。
+console_quiet_on() {
+  [[ -z "${KLB_FB_PRINTK:-}" ]] || return 0
+  [[ -r /proc/sys/kernel/printk ]] || return 0
+  KLB_FB_PRINTK="$(awk '{print $1}' /proc/sys/kernel/printk 2>/dev/null)"
+  [[ "$KLB_FB_PRINTK" =~ ^[0-9]+$ ]] || { unset KLB_FB_PRINTK; return 0; }
+  export KLB_FB_PRINTK
+  dmesg -n 1 >/dev/null 2>&1 || true
+}
+console_quiet_off() {
+  [[ -n "${KLB_FB_PRINTK:-}" ]] || return 0
+  dmesg -n "$KLB_FB_PRINTK" >/dev/null 2>&1 || true
+  unset KLB_FB_PRINTK
+}
+
 # FbTerm 1.7 sets TERM=linux; mark only the child it starts on its own PTY.
 # DejaVu supplies Latin and box drawing, Noto supplies double-cell Chinese.
 KLB_FBTERM_CMD=(fbterm '--font-names=DejaVu Sans Mono,Noto Sans Mono CJK SC'
@@ -994,11 +1010,13 @@ run_console() {
   terminal="$(tty)"
   [[ "$terminal" =~ ^/dev/tty[0-9]+$ ]] && command -v fbterm >/dev/null || return 0
   marker="$(mktemp -d /tmp/klburn-vt.XXXXXX)" || return 0
+  console_quiet_on
+  printf '\033[2J\033[3J\033[H'
   # FbTerm hides the kernel cursor by writing to stdin. A fresh O_RDWR open
   # also keeps its O_NONBLOCK changes off the parent console.
+  local rc=0
   KLB_FB_MARKER="$marker/started" KLBURN_FBTERM_VT="$terminal" LC_ALL=C.UTF-8 \
-    "${KLB_FBTERM_CMD[@]}" /bin/bash "$entry" <> /proc/self/fd/0
-  local rc=$?
+    "${KLB_FBTERM_CMD[@]}" /bin/bash "$entry" <> /proc/self/fd/0 || rc=$?
   if [[ -e "$marker/started" ]]; then
     rm "$marker/started"; rmdir "$marker"; exit "$rc"
   fi

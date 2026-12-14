@@ -37,6 +37,8 @@ source "$KLB_ROOT/lib/core.sh"
 #    就是在说一件它没做过的事（和"报告不许看起来像整机验收过了"同一条红线，
 #    只是搬到了屏幕上）。1.10.0 第一次出盘就是这样，看截图才发现的。
 BRAND_TAGLINE="Memory-Only Test"
+# fbterm 父进程在这里等待并退出，子进程后续用 cleanup 接管。
+trap console_quiet_off EXIT
 run_console "$0"
 source "$KLB_ROOT/lib/ui.sh"
 source "$KLB_ROOT/lib/storage.sh"
@@ -66,8 +68,11 @@ cleanup() {
     pkill -P "$BURN_PID" 2>/dev/null || true
     kill "$BURN_PID" 2>/dev/null || true
   fi
+  console_quiet_off
 }
 trap cleanup EXIT
+# 从首屏保护到报告收尾，保留内核 ring buffer 供复查。
+console_quiet_on
 
 banner mem
 _log_raw "[$(ts)] INFO  KLBurn MEMORY EDITION v${KLBURN_VERSION:-?} (git ${GIT_COMMIT:-unknown})  built ${BUILD_DATE:-?}"

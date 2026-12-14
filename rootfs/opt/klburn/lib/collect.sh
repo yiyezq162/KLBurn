@@ -970,6 +970,36 @@ dmi_psu_list() {
     }' "$f"
 }
 
+# 先保留全部显式编号，再按 DMI 顺序（含空槽）分配 BMC 剩余编号。
+# 传感器和 SDR 可能只提供部分槽位，编号用尽时不能重复借用别路的读数。
+psu_slot_list() {
+  local raw="${1:-$RAW_DIR}" loc st real n i next=0
+  local -a slots=() ids=() available=()
+  local -A reserved=()
+  mapfile -t slots < <(dmi_psu_list "$raw/dmidecode-psu.txt")
+  for i in "${!slots[@]}"; do
+    loc="${slots[i]%%|*}"
+    if [[ "$loc" =~ ([0-9]+) ]]; then
+      ids[i]="${BASH_REMATCH[1]}"
+      reserved["${ids[i]}"]=1
+    fi
+  done
+  while read -r n; do
+    [[ -n "${reserved[$n]:-}" ]] || available+=("$n")
+  done < <(sed -nE 's/^[[:space:]]*PSU?_?[[:space:]]*([0-9]+).*$/\1/ip' \
+    "$raw/ipmi-sensors.txt" "$raw/ipmi-sdr.txt" 2>/dev/null | sort -nu)
+  for i in "${!slots[@]}"; do
+    IFS='|' read -r loc st real <<<"${slots[i]}"
+    n="${ids[i]:-}"
+    if [[ -z "$n" ]]; then
+      n="${available[next]:-}"
+      next=$((next+1))
+      if [[ -z "$loc" || "${loc,,}" == "default string" ]]; then loc="${n:+PSU$n}"; fi
+    fi
+    printf '%s|%s|%s|%s\n' "$n" "$loc" "$st" "$real"
+  done
+}
+
 # 某个电源有没有交流输入 -> present | absent | unknown
 #
 # 判据是 BMC 的输入电压/输入功率传感器，比 DMI 的 Status 靠得住：
@@ -977,22 +1007,25 @@ dmi_psu_list() {
 # 而 Vin 读不到值或读到 0 V，就是这一路确实没进电。
 psu_ac_state() {
   local idx="$1" f="${2:-$RAW_DIR/ipmi-sensors.txt}"
-  [[ -f "$f" ]] || { printf 'unknown'; return; }
+  [[ -n "$idx" && -f "$f" ]] || { printf 'unknown'; return; }
 
-  local line v
-  # 常见命名：PSU1_Vin / PSU1 VIN / PS1 Input Voltage / PSU1_Pin
-  line="$(grep -iE "^[[:space:]]*(PSU|PS)_?${idx}[[:space:]_-]*(Vin|VIN|AC[_ ]?In|Input[_ ]?Volt|Pin)" \
-          "$f" 2>/dev/null | head -1)"
-  [[ -n "$line" ]] || { printf 'unknown'; return; }
-
-  v="$(awk -F'|' '{gsub(/[[:space:]]/,"",$2); print $2}' <<<"$line")"
-  if [[ "$v" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
-    # 输入电压/功率大于 0 就算有电（交流 100~240V，功率几十瓦起）
-    awk -v x="$v" 'BEGIN{exit !(x > 1)}' && printf 'present' || printf 'absent'
-  else
-    # na / no reading = 这个电源模块没在工作
-    printf 'absent'
-  fi
+  local state kind prefix="^[[:space:]]*(PSU|PS)_?[[:space:]]*${idx}[[:space:]_-]*"
+  local voltage='(Vin|AC[_ ]?In|Input[_ ]?Volt)'
+  # AC_In 也可能是功率或电流。备用电源空载时优先看电压，找不到才看负载。
+  for kind in "$voltage" '(Pin|Input[_ ]?Powe|AC[_ ]?In)'; do
+    state="$(awk -F'|' -v prefix="$prefix" -v kind="$kind" -v voltage="$voltage" '
+      BEGIN { pat = tolower(prefix kind) }
+      NF >= 2 && tolower($1) ~ pat {
+        if (kind == voltage && (tolower($3) ~ /^[[:space:]]*(watts|amps)[[:space:]]*$/ ||
+                                tolower($1) ~ /(pwr|pow|watt|curr)/)) next
+        # 保留原判据：数值大于 1 才算有电，na / no reading 按未接入处理。
+        gsub(/[[:space:]]/, "", $2)
+        print ($2 ~ /^[0-9]+(\.[0-9]+)?$/ && $2 + 0 > 1) ? "present" : "absent"
+        exit
+      }' "$f" 2>/dev/null)"
+    [[ -z "$state" ]] || break
+  done
+  printf '%s' "${state:-unknown}"
 }
 
 # 同一件事的第二个来源：BMC 的**离散量**电源状态传感器 -> present | absent | unknown
@@ -1024,7 +1057,7 @@ psu_ac_state() {
 #      `Disabled` / 空的一律 unknown（读不到 ≠ 没电，§2-2）。
 psu_ac_state_sdr() {
   local idx="$1" f="${2:-$RAW_DIR/ipmi-sdr.txt}"
-  [[ -f "$f" ]] || { printf 'unknown'; return; }
+  [[ -n "$idx" && -f "$f" ]] || { printf 'unknown'; return; }
 
   local line st
   # 常见命名：PSU1_Status / PS1 Status / PSU 1 Status
@@ -1104,7 +1137,7 @@ check_psu() {
 
   PSU_NOAC_IDS=""
   local psus=() line
-  while IFS= read -r line; do [[ -n "$line" ]] && psus+=("$line"); done < <(dmi_psu_list)
+  mapfile -t psus < <(psu_slot_list)
 
   if (( ${#psus[@]} == 0 )); then
     result_add "check_psu" "电源" "$ST_SKIP" \
@@ -1112,28 +1145,7 @@ check_psu() {
     return
   fi
 
-  # 上报了、但每一条都是空槽位（占位符 + 未在位）。和"压根没上报"是两回事，
-  # 得分开说：前者是 BIOS 把表填满了占位符，后者是根本没这张表。
-  # 两种都判 SKIP —— 我们确实没有可用的电源数据，说不出这台机器电源好不好。
-  local usable=0 _i=0
-  for line in "${psus[@]}"; do
-    _i=$((_i+1))
-    local _loc="${line%%|*}"
-    local _st="${line#*|}"; _st="${_st%%|*}"
-    local _real="${line##*|}"
-    local _n; _n="$(printf '%s' "$_loc" | grep -oE '[0-9]+' | head -1)"
-    [[ -n "$_n" ]] || _n="$_i"
-    psu_is_real "$_real" "$_n" || continue
-    [[ "$_st" == *"Present"* && "$_st" != *"Not Present"* ]] || continue
-    usable=$((usable+1))
-  done
-  if (( usable == 0 )); then
-    result_add "check_psu" "电源" "$ST_SKIP" \
-      "BIOS 上报的电源槽位均标记为未在位、且没有型号或序列号，据此无法判定电源状态\
-（部分机型的 BIOS 不填这张表）。此项不影响整机结论。" "raw/dmidecode-psu.txt"
-    return
-  fi
-
+  local n loc st real
   # BMC 历史事件里的电源相关记录，单独摘一份出来存证
   local sel_psu=0
   if [[ -f "$RAW_DIR/ipmi-sel-pre.txt" ]]; then
@@ -1142,18 +1154,10 @@ check_psu() {
     sel_psu="$(count_lines "$RAW_DIR/ipmi-sel-psu.txt")"
   fi
 
-  local total=0 present=0 idx=0 ac_read=0 live=0
+  local present=0 ac_read=0 live=0
   local noac=() broken=() suspect=()
   for line in "${psus[@]}"; do
-    idx=$((idx+1))
-    local loc="${line%%|*}" rest="${line#*|}"
-    local st="${rest%%|*}" real="${rest##*|}"
-    [[ -n "$loc" ]] || loc="PSU${idx}"
-
-    # 位置名里带编号就用它（PSU2 -> 2），否则按出现顺序当编号。
-    # ⚠️ 必须排在下面那条"幽灵槽位"之前 —— psu_is_real 要拿这个编号去问 BMC。
-    local n; n="$(printf '%s' "$loc" | grep -oE '[0-9]+' | head -1)"
-    [[ -n "$n" ]] || n="$idx"
+    IFS='|' read -r n loc st real <<<"$line"
 
     # 幽灵槽位（0 W + 身份全是占位符、而且 BMC 也没读到这一路进电）整条不算 ——
     # 不进总数，也不进"在位"数。BMC 读到进电时 psu_is_real 会把它捞回来（见那个函数）。
@@ -1162,8 +1166,6 @@ check_psu() {
       continue
     fi
     [[ "$real" == "1" ]] || dbg "psu $loc DMI 像空槽位，但 BMC 读到这一路有交流输入，按真电源计入"
-    total=$((total+1))
-
     # ⚠️ **`Not Present` 里含有 `Present` 子串。** 原来写的是
     #       [[ "$st" == *"Present"* ]] || continue
     #    于是槽位明写 "Not Present" 也被算成在位 —— 海光那台两个槽位 DMI 全是
@@ -1213,6 +1215,16 @@ check_psu() {
       fi
     fi
   done
+
+  # 上报了、但每一条都是空槽位（占位符 + 未在位）。和"压根没上报"是两回事，
+  # 得分开说：前者是 BIOS 把表填满了占位符，后者是根本没这张表。
+  # 两种都判 SKIP —— 我们确实没有可用的电源数据，说不出这台机器电源好不好。
+  if (( present == 0 )); then
+    result_add "check_psu" "电源" "$ST_SKIP" \
+      "BIOS 上报的电源槽位均标记为未在位、且没有型号或序列号，据此无法判定电源状态\
+（部分机型的 BIOS 不填这张表）。此项不影响整机结论。" "raw/dmidecode-psu.txt"
+    return
+  fi
 
   local sel_txt=""
   (( sel_psu > 0 )) && sel_txt="；BMC 历史事件中有 ${sel_psu} 条电源相关记录"

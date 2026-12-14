@@ -638,6 +638,50 @@ echo "=== 电源：每一路有没有进电 ==="
 has "$OUT" "交流输入" "新增列"
 has "$OUT" "未接入"   "PSU2 的 Vin 读不到值"
 
+check "电源表按显式位置或 BMC 起始编号匹配，型号中的数字不改槽位" "OK" \
+  "$(python3 -B - "$GEN" "$TMP/run-psu-slots" <<'PY'
+from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(sys.argv[1]).parent))
+from generate_report import Data, table
+
+run = Path(sys.argv[2])
+raw = run / "raw"
+raw.mkdir(parents=True)
+def check_rows(locations, sensors, sdr, expected):
+    (raw / "dmidecode-psu.txt").write_text("\n\n".join(
+        f"Handle 0x000{i}, DMI type 39, 22 bytes\nSystem Power Supply\n"
+        f"\tLocation: {loc}\n\tName: Power 1200\n\tStatus: Present, OK"
+        for i, loc in enumerate(locations)))
+    (raw / "ipmi-sensors.txt").write_text(sensors)
+    (raw / "ipmi-sdr.txt").write_text(sdr)
+    rows = Data(str(run)).psus()
+    assert [(p["位置"], p["交流输入"]) for p in rows] == expected, rows
+    assert all("<td>" + (loc or "—") + "</td>" in table(rows) for loc, _ in expected)
+
+unknown = ["Default string"] * 2
+zero = [("PSU0", "未接入"), ("PSU1", "正常")]
+vin = "PSU0_Input_Volt | 0 | Volts\nPSU1_Input_Volt | 220 | Volts"
+check_rows(unknown, vin, "", zero)
+check_rows(["PSU1", "PSU0"], vin, "", zero[::-1])
+check_rows(["PSU1", "Default string"], vin, "", zero[::-1])
+check_rows(["Default string", "PSU0"], vin, "", zero[::-1])
+check_rows(["Default string", "PSU2"], "PSU2_Vin | 224\nPSU4_Vin | 0", "",
+           [("PSU4", "未接入"), ("PSU2", "正常")])
+check_rows(unknown, "PSU0_Vin | 224\nPSU_Vin | 0", "PSU_Status | Power Supply AC lost",
+           [("PSU0", "正常"), (None, None)])
+check_rows(unknown, "PSU0_Pin | 60\nPSU1_Input_Power | 0\nPSU0_AC_In | 0\nPSU1_VIN | 224", "", zero)
+check_rows(unknown, "PSU0_AC_In | 3 | Amps\nPSU0_AC_In_Volt | 0 | Volts\n"
+           "PSU1_AC_In_Pwr | 0 | Watts\nPSU1_Vin | 220 | Volts", "", zero)
+check_rows(unknown, "PSU0_AC_In_Pwr | 0 | Watts\nPSU1_AC_In_Pwr | 80 | Watts", "", zero)
+check_rows(unknown, "PSU0_Input_Powe | 0\nPSU1_Pin | 40", "", zero)
+check_rows(unknown, "PSU0_Output_Curr | 22 | Amps", "PSU0_Status | Power Supply AC lost\nPSU1_Status | Presence detected", zero)
+check_rows(unknown, "PSU1_Vin | 0\nPSU2_Vin | 220", "PSU01_Status | No Reading",
+           [("PSU1", "未接入"), ("PSU2", "正常")])
+print("OK")
+PY
+)"
+
 echo
 echo "=== DMI 的状态字段要说人话 ==="
 # 一份中文报告里，「状态」那一格原样印着 `Present, OK` / `Populated, Enabled`，
@@ -1556,13 +1600,17 @@ EOF
 time,index,name,temp_c,power_w,clock_sm_mhz,util_pct,mem_used_mb,fan_pct,temp_tlimit_c
 10:00:05,0,NVIDIA RTX 4090,42,58,420,0,12,30,42
 10:00:10,0,NVIDIA RTX 4090,71,431,2520,100,21504,62,13
-10:00:15,0,NVIDIA RTX 4090,79,449,2490,100,21504,71,5
+10:00:15,0,NVIDIA RTX 4090 fioSMARTCTL,79,449,2490,100,21504,71,5
 EOF
   fi
 
   OUTS="$TMP/report-scope-$sc.html"
   "$GEN" --run-dir "$RS" --out "$OUTS" >/dev/null 2>&1
   check "$sc：报告生成成功" "0" "$?"
+  if [[ "$sc" == gpu ]]; then
+    check "显卡频率、风扇、温度和功耗图例均清理替换后新出现的禁词" "4" \
+      "$(grep -o 'class="legend"[^>]*>GPU0 NVIDIA RTX 4090 ……' "$OUTS" | wc -l)"
+  fi
 
   # ① 抬头必须写明范围 —— 这是整组里最要紧的一条
   has "$OUTS" "本轮范围 <b>${SCOPE_NAME[$sc]}</b>" "$sc：抬头写明本轮范围"
@@ -2005,6 +2053,11 @@ EOF
 cat > "$P2/raw/gpu-delta.txt" <<'EOF'
 NVRM: Xid (PCI:0000:41:00): 119, GSP RPC timeout
 EOF
+cat > "$P2/gpu_metrics.csv" <<'EOF'
+index,name,temp_c,power_w
+0,Demo & ｆｉｏSMARTCTL,44,58
+0,Demo & ｆｉｏSMARTCTL,72,432
+EOF
 
 P2ZH="$TMP/p2-zh.html"
 P2EN="$TMP/p2-en.html"
@@ -2041,14 +2094,30 @@ has    "$P2EN" "Motherboard clock unsynced"               "英文版无效 RTC �
 has_no "$P2EN" "/psn/"                                    "英文版同样清洗 /psn/"
 check  "英文报告零外链 src/href" "0" "$(grep -coE '(src|href)="https?://' "$P2EN" || true)"
 # 双语 FORBIDDEN 守卫（剥除 <pre> 原始日志块后，zh/en 均零内部/工具词）
-check "双语客户报告（剥除 pre 后）零 FORBIDDEN 泄漏" "OK" "$(python3 - "$P2ZH" "$P2EN" <<'PYEOF'
-import re, sys
+check "双语客户报告（剥除 pre 后）零 FORBIDDEN 泄漏" "OK" "$(python3 -B - "$GEN" "$P2" "$P2ZH" "$P2EN" <<'PYEOF'
+import html, json, re, sys, unicodedata
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[1]).parent))
+from customer_export import _INTERNAL_TERMS_RE, sanitize_public_model
+from generate_report import E_public, collapsible
+for value in ("Raw Logs", "Raw Telemetry Logs", "主机TBW指标", "ｓｍａｒｔｃｔｌ", "SSD/FIO",
+              "fioSMARTCTL", "fiofioSMARTCTL"):
+    assert sanitize_public_model(value) is None
+    assert not _INTERNAL_TERMS_RE.search(unicodedata.normalize("NFKC", E_public(value)))
+    assert "<pre>" + value + "</pre>" in collapsible("Evidence", value)
+assert sanitize_public_model("芯片 A/3@2.4+®") == "芯片 A 3 2.4+®"
+assert sanitize_public_model("盘" * 101) == "盘" * 100
 bad_re = re.compile(r"deadbeef|smartctl|storcli|dmidecode|lspci|lsblk|ipmitool|nvidia-smi|weasyprint|通电时间|已用寿命|power-on hours|wear level|internal report|内部报告", re.I)
-for p in sys.argv[1:]:
+for p in sys.argv[3:]:
     txt = open(p, encoding="utf-8").read()
-    body = re.sub(r"<pre\b[^>]*>.*?</pre>", "", txt, flags=re.S | re.I)
-    m = bad_re.search(body)
+    assert txt.count("GPU0 Demo &amp; ……") == 2
+    body = re.sub(r"<pre>[^<]*</pre>", "", txt)
+    body = re.sub(r"<h2>(?:[一二三四五六七八九十]+、原始日志|[1-9][0-9]*\. Raw (?:Telemetry )?Logs)</h2>", "", body)
+    body = unicodedata.normalize("NFKC", html.unescape(body))
+    m = bad_re.search(body) or _INTERNAL_TERMS_RE.search(body)
     assert not m, f"FORBIDDEN hit in {p}: {m.group(0)}"
+    embedded = re.search(r'<script type="application/json" id="klburn-report-data">(.*?)</script>', txt)
+    assert json.loads(embedded[1]) == json.loads((Path(sys.argv[2]) / "customer_report.json").read_text())
 print("OK")
 PYEOF
 )"

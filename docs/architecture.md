@@ -134,6 +134,7 @@ WARN 不拉低结论但要在抬头单独列出来 —— 少一条内存、少�
 `klburn.service` 在 tty1 上把 `factory-test.sh` 拉起来，之后是：
 
 ```
+启动     run_console() → console_quiet_on()，首屏至收尾保持静音
 STEP 1   定位报告存储位置        mount_data_partition()      四层回退，见 §8
          └─ 找不到就黄色大框警告，报告落 /tmp，流程继续
 
@@ -174,12 +175,10 @@ PHASE 2  性能基准（机器空闲时）   bench_all()
 
 PHASE 3  CPU / 内存 / GPU 并发压测   三个子 shell 同时跑满所选时长
          refresh_sel_baseline()      紧贴压测开始刷新 BMC SEL 差分基线
-         console_quiet_on()        先把内核消息从控制台上压下去
          progress_bar_concurrent() 每 2 秒整屏重绘一次仪表盘
 
 PHASE 4  硬盘压测（单独跑，不并发） 只在两道确认都过了才有
          run_disk_with_dashboard() 同样是整屏重绘，换成逐盘带宽/IOPS/温度视角
-         console_quiet_off()       压测全部结束后恢复
 
 PHASE 5  测后复查                verify_all()
          collect_smart post → verify_smart → verify_disk_temp
@@ -191,6 +190,7 @@ PHASE 5  测后复查                verify_all()
          generate_internal.py  -> raw/INTERNAL_*.html（内部）
 
          verdict_banner()  PASS/FAIL 大字 + 收尾菜单 r/p/s/t
+         cleanup() → console_quiet_off()，维护 shell 交互期间临时恢复
 ```
 
 **为什么顺序不能随便改**（`test-hw-checks.sh` 里有断言锁着）：
@@ -434,7 +434,7 @@ rootfs/opt/klburn/
 | `check_sn_consistency` | 序列号一致性 | BIOS 与 BMC 两处一致 | 两处不一致 / BIOS 没填 | 两处都读不到 | — |
 | `check_nic_selftest` | 网卡自检 | 网卡自己报 PASS / **没接网线的口**只有依赖链路的子项没过 | **没接网线的口**上寄存器类子项没过（拆不出是网线还是卡） | 驱动不提供自检 / 自检超时未返回（不等它，1.11.13） | **已接网线的口**上，非网线相关的子项没过 |
 | `verify_disk_selftest` | 硬盘自检 | 硬盘自己报通过 | — | 本轮没跑完 / 被打断 / 不支持 | **硬盘自己报未通过** |
-| `verify_bmc_sensors` | 部件传感器复查（**只在 full 范围**） | 全在主板设定的上下限内 | 越 non-critical / **读数为 0** | 无 BMC / 无带阈值的传感器 | **越 critical**（读数为 0 除外） |
+| `verify_bmc_sensors` | 部件传感器复查（**只在 full 范围**） | 可判项均无异常 | 触发告警或临界读数为 0 | 无 BMC / 无可判读数 | 非零临界异常或 nr（已知未接交流的电源零值除外） |
 | `collect_fwts` | 固件自检留档 | 无失败无告警 | 有失败或告警 | 未包含固件自检程序 | — |
 | `validate_cpu_sdc` | CPU 计算正确性 | 诊断未发现算错 | — | 没带程序 / 没有有效结论 | **诊断发现算错了** |
 | `validate_gpu_diag` | 显卡专项诊断 | 厂商诊断逐项通过 | — | 没带程序 / 与驱动或型号不匹配 | **厂商诊断报 Fail** |
@@ -476,6 +476,19 @@ rootfs/opt/klburn/
 > 等于拿我们自己编的标准去卡客户的机器。详见 §7 和 `lib/bench.sh` 文件头。
 
 几条值得单独说的：
+
+**电源槽位先对齐再判定。** DMI Location 有数字就按该编号查，包括显式 PSU0。
+先预留所有显式编号，再按 DMI 顺序（含空槽）分配传感器表和 SDR 中剩余的编号，
+从小到大，用尽后该路交流输入未知。型号中的数字不参与编号。采集、配置屏和报告
+优先看该路输入电压，没有电压行才看输入功率，两者都没有时再看 SDR 状态。
+这样空载备用电源的 0 W 不会盖过正常的 224 V。
+
+**传感器先排除不可信的限值。** Watts 和 Amps 的上限仅留档，在校验前就剔除，
+以免错误上限连带撤销有效下限。告警上限高于临界上限时停用这一对上限，
+告警下限低于临界下限时停用这一对下限。下限大于或等于上限时剔除冲突的两端，
+保留其余可用限值。没有有效限值时，功率和电流只认不可恢复状态（nr），
+其他传感器还保留控制器的临界（cr）和告警（nc）状态。其余无依据的读数跳过，
+不计入正常项。临界零值仍降级，已确认未接交流的电源零值不重复告警。
 
 **电源的 FAIL 门槛卡得很死。** 只接一半电源线在测试台上是常态，
 所以"没进电"绝不能判故障。判 FAIL 只有一种情况：**BMC 确认这一路有交流输入、
@@ -1187,7 +1200,7 @@ check_fans() {
     > **每 2 秒闪一下**（e2e 截图逮到过一张只画了两行的）。原地覆盖没有空白帧。
     被别人写脏了下一次重绘自动修好，不跟光标较劲。**但这有前提**，三条都要成立：
     - 压测子进程的 stdout/stderr 全部重定向进日志文件，一个字都不上屏
-    - 进仪表盘前 `console_quiet_on`（`dmesg -n 1`）把内核消息压下去，
+    - 首屏前 `console_quiet_on`（`dmesg -n 1`）把内核消息压下去，
       退出时 `console_quiet_off` 恢复；只动 console loglevel，**不动 ring buffer**
       （dmesg 采集和 OOM 判定读的都是 ring buffer）
     - `capture()` 里吃掉 bash `Killed` 的那层不能动
@@ -2192,8 +2205,15 @@ ESC[J          抹掉下面上一帧更高时残留的部分（screen_end）
 - **每行必须 `ESC[K`**：面板只有 80~120 列，而上一屏（开机日志）可能是 160 列的，
   原地覆盖盖不住右边那截，e2e 截图里看得清清楚楚
 
+full 和 mem 的内核参数包含 `quiet loglevel=1 systemd.show_status=false`，
+systemd 的 `10-quiet.conf` 也关闭启动状态。仅在启动 fbterm 前清一次底层 VT
+及回滚区，串口继续走 ASCII。子进程继承静音前的日志级别，基准、压测、复查、
+报告生成和收尾菜单均保持静音。进入维护 shell 时恢复，返回界面后重新静音，
+菜单重跑时通过环境变量保留初始级别。退出时由 cleanup 恢复，fbterm 子进程
+异常退出时由父进程的 EXIT 陷阱兜底。`run_state.py` 的错误输出进入运行日志。
+
 被别人写脏了下一帧自动盖回来，不跟光标较劲。**但前提是压测子进程一个字都不上屏**
-（全部重定向进日志文件）、进仪表盘前 `console_quiet_on`（只动 console loglevel，
+（全部重定向进日志文件）、首屏前 `console_quiet_on`（只动 console loglevel，
 **不动 ring buffer**）。
 
 ### 改这块之前

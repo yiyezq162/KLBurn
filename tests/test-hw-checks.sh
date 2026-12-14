@@ -358,6 +358,49 @@ SENS_UNRELATED='CPU0_Temp | 45.000 | degrees C | ok | 3.100'
 psu_case "$DMI_OK_OK" "$SENS_BOTH_HOT"
 check "两路都有电、状态都正常 -> PASS" "PASS" "$LAST_STATUS"
 
+DMI_UNNUMBERED="${DMI_OK_OK//PSU[12]/Default string}"
+SENS_ZERO_BASED='PSU0_Input_Volt | 0.000 | Volts | ok
+PSU1_Input_Volt | 220.000 | Volts | ok'
+psu_case "$DMI_UNNUMBERED" "$SENS_ZERO_BASED"
+check "无位置编号时从 PSU0 开始，未接电的编号留给测后复查" "WARN:0" "$LAST_STATUS:$PSU_NOAC_IDS"
+check "接线提示点名 PSU0，不能把 BIOS 占位符当位置" "yes" \
+      "$([[ "$LAST_DETAIL" == *PSU0* && "$LAST_DETAIL" != *"Default string"* ]] && echo yes)"
+psu_case "$DMI_UNNUMBERED" "" 'PSU0_Status | 00h | ok | 10.0 | Power Supply AC lost
+PSU1_Status | 01h | ok | 10.1 | Presence detected'
+check "只有 SDR 也能发现零起算" "WARN:0" "$LAST_STATUS:$PSU_NOAC_IDS"
+psu_case "${DMI_OK_OK/PSU2/PSU0}" "$SENS_ZERO_BASED"
+check "显式 PSU0 即使排在第二个也按编号匹配" "WARN:0" "$LAST_STATUS:$PSU_NOAC_IDS"
+psu_case "${DMI_OK_OK/PSU2/Default string}" "$SENS_ZERO_BASED"
+check "显式 PSU1 占位后，后一个无编号槽位必须匹配 PSU0" "WARN:0" "$LAST_STATUS:$PSU_NOAC_IDS"
+psu_case "${DMI_OK_OK/PSU1/Default string}" $'PSU2_Vin | 224\nPSU4_Vin | 0'
+check "先给后面的 PSU2 留位，前一个无编号槽位使用剩余的 PSU4" "WARN:4" "$LAST_STATUS:$PSU_NOAC_IDS"
+psu_case "$DMI_UNNUMBERED" $'PSU1_Vin | 224\nPSU_Vin | 0' 'PSU_Status | Power Supply AC lost'
+check "编号耗尽的槽位不能借用无编号电压或离散状态" $'1|PSU1|Present, OK|1\n||Present, OK|1' "$(psu_slot_list)"
+check "没有可分配的编号时交流输入未知" "unknown" "$(psu_ac_state_any "")"
+psu_case "$DMI_UNNUMBERED" 'PSU0_Input_Power | 0 | Watts
+PSU1_Pin | 0 | Watts
+PSU0_Input_Volt | 224 | Volts
+PSU1_VIN | 224 | Volts'
+check "0W 在 224V 前面也按电压判断两路正常" "PASS:" "$LAST_STATUS:$PSU_NOAC_IDS"
+psu_case "$DMI_OK_OK" 'PSU1_AC_In_Pwr | 0 | Watts
+PSU1_Vin | 220 | Volts
+PSU2_AC_In | 0 | Amps
+PSU2_AC_In_Volt | 224 | Volts'
+check "AC_In 功率或电流排在电压之前，仍按实际电压判定" "PASS:" "$LAST_STATUS:$PSU_NOAC_IDS"
+check "PSU1_AC_In_Pwr 的 0W 不遮挡 220V" "present" "$(psu_ac_state 1)"
+psu_case "$DMI_OK_OK" 'PSU1_AC_In_Pwr | 0 | Watts
+PSU2_AC_In_Pwr | 80 | Watts'
+check "没有电压时 AC_In_Pwr 仍能判断有无交流输入" "absent present" \
+      "$(psu_ac_state 1) $(psu_ac_state 2)"
+psu_case "$DMI_UNNUMBERED" 'PSU0_Pin | 60 | Watts
+PSU0_AC_In | 0 | Volts
+PSU1_Input_Powe | 224 | Watts'
+check "明确的 0V 优先于功率，无电压行才用输入功率" "WARN:0" "$LAST_STATUS:$PSU_NOAC_IDS"
+psu_case "$DMI_UNNUMBERED" "$SENS_PSU2_DEAD" 'PSU01_Status | 00h | ok | 10.0 | Presence detected'
+check "PSU01 不触发零起算，保留一基编号" "WARN:2" "$LAST_STATUS:$PSU_NOAC_IDS"
+psu_case "${DMI_OK_CRIT//PSU[12]/Default string}" "$SENS_ZERO_BASED"
+check "PSU1 确认有交流输入但模块 Critical 仍判故障" "FAIL" "$LAST_STATUS"
+
 # ⚠️ `Not Present` 里含有 `Present` 子串。原来判在位写的是 *"Present"*，
 # 于是槽位明写 "Not Present" 也被算成在位 —— 海光那台两个槽位 DMI 全是
 # `Status: Not Present` / `Plugged: No`，报告却打出「共 2 个电源模块在位，
@@ -4055,6 +4098,67 @@ check "越 non-critical -> warn" "1" \
 check "越 critical -> crit"     "1" \
       "$(ipmi_sensor_scan "$TMP/sensors-temp.txt" | grep -c '^crit|' || true)"
 
+# 前两行来自同一台机器。功率/电流越上限不影响出货，下限、零值、nr 照判。
+cat > "$TMP/sensors-load.txt" <<'EOF'
+PSU0_Output_Curr | 22.000 | Amps | ok | na | na | na | 254.000 | 20.000 | na
+PSU0_Output_Powe | 1100.000 | Watts | ok | na | na | na | 940.000 | na | na
+PSU0_Output_Curr | 35 | Amps | cr | na | na | na | 25 | 30 | na
+Load | 50 | Watts | nr | na | na | na | 10 | 20 | na
+Low | 1 | Amps | ok | na | 3 | 4 | 2 | 2 | na
+Idle | 0 | Watts | ok | na | 3 | 4 | na | na | na
+Weak | 3 | Watts | ok | na | 2 | 4 | na | na | na
+PSU   0_Vin | 0 | Volts | nr | na | 80 | 86 | na | na | na
+PS_   0_Vout | 0 | Volts | cr | na | na | na | na | na | na
+PSU01_Vin | 0 | Volts | nr | na | 80 | 86 | na | na | na
+EOF
+check "负载仅忽略上限，PSU0 未接交流的零读数不重复报告" \
+      "crit crit zero warn noac noac crit" \
+      "$(ipmi_sensor_scan "$TMP/sensors-load.txt" 0 | cut -d'|' -f1 | paste -sd' ' -)"
+check "错误的 2A 上限不能撤销 3A 临界下限" "crit|Low|1|Amps|低于主板设定的临界下限 3" \
+      "$(ipmi_sensor_scan "$TMP/sensors-load.txt" | grep -F '|Low|')"
+cat > "$TMP/sensors-status.txt" <<'EOF'
+Temp | 108 | degrees C | cr | na | na | na | 100 | 90 | na
+Fan | 0 | RPM | cr | na | 400 | 600 | na | na | na
+FanInv | 0 | RPM | cr | na | 600 | 400 | na | na | na
+Rail | 11 | Volts | nc | na | 12 | na | 12 | na | na
+Unknown | 1 | Volts | ok | na | 12 | na | 12 | na | na
+EOF
+check "限值全失效时保留临界和告警状态，停转仍降级，无结论不算正常" \
+      "crit|Temp|108|degrees C|管理控制器报告临界状态
+zero|Fan|0|RPM|低于主板设定的临界下限 400
+zero|FanInv|0|RPM|管理控制器报告临界状态
+warn|Rail|11|Volts|管理控制器报告告警状态" "$(ipmi_sensor_scan "$TMP/sensors-status.txt")"
+cat > "$TMP/sensors-partial.txt" <<'EOF'
+Temp | 108 | degrees C | cr | na | 5 | 10 | 100 | 90 | na
+Fan | 0 | RPM | cr | na | 600 | 400 | 15000 | 16000 | na
+PSU1_Fan | 0 | RPM | cr | na | 600 | 400 | 15000 | 16000 | na
+Rail | 11 | Volts | nc | na | 5 | 12 | 12 | 14 | na
+Valid | 11 | Volts | cr | na | 5 | 10 | 12 | 14 | na
+Low | 2 | Volts | nc | na | 5 | 10 | 100 | 90 | na
+Load | 35 | Amps | cr | na | 3 | 4 | 25 | 30 | na
+EOF
+check "部分限值失效时保留控制器异常、零值降级和有效限值的优先级" \
+      "crit|Temp|108|degrees C|管理控制器报告临界状态
+zero|Fan|0|RPM|管理控制器报告临界状态
+noac|PSU1_Fan|0|RPM|管理控制器报告临界状态
+warn|Rail|11|Volts|管理控制器报告告警状态
+ok|Valid|11|Volts|
+crit|Low|2|Volts|低于主板设定的临界下限 5
+ok|Load|35|Amps|" "$(ipmi_sensor_scan "$TMP/sensors-partial.txt" 1)"
+cat > "$TMP/sensors-inverted.txt" <<'EOF'
+Upper | 98 | degrees C | ok | na | 5 | 10 | 100 | 90 | na
+Lower | 500 | RPM | ok | na | 600 | 400 | 800 | 900 | na
+KeepLow | 1 | Volts | ok | na | 5 | 10 | 100 | 90 | na
+KeepHigh | 950 | RPM | ok | na | 600 | 400 | 800 | 900 | na
+Touch | 11 | Volts | ok | na | 5 | 12 | 12 | 14 | na
+Cross | 11 | Volts | ok | na | 12 | na | 10 | 14 | na
+Reverse | 12 | Volts | ok | na | 10 | 11 | na | 9 | na
+KeepOuter | 16 | Volts | ok | na | 5 | 13 | 12 | 14 | na
+EOF
+check "各类传感器剔除倒置和交叉限值，同时保留没有冲突的限值" \
+      "ok ok crit crit ok ok crit" \
+      "$(ipmi_sensor_scan "$TMP/sensors-inverted.txt" | cut -d'|' -f1 | paste -sd' ' -)"
+
 # 一条阈值都没有的传感器：**跳过**。"没有可比的东西"不等于"没问题"
 cat > "$TMP/sensors-nothr.txt" <<'EOF'
 Some_Reading     | 42.000     | unspecified| ok    | na        | na        | na        | na        | na        | na
@@ -4145,6 +4249,16 @@ sensor_case() {
   RAW_DIR="$TMP"; RUN_DIR="$TMP"
 }
 
+sensor_case "$(head -3 "$TMP/sensors-load.txt")"
+check "只有被忽略的负载上限时跳过，不虚增正常项" "SKIP" "$LAST_STATUS"
+while IFS= read -r load_row; do
+  sensor_case "$load_row
+CPU Temp | 45 | degrees C | ok | na | na | na | 80 | 90 | na"
+  check "PSU0 负载不阻断出货且仅计入正常温度项：$load_row" "PASS:1" \
+    "$LAST_STATUS:$(grep -c '核对 1 项部件传感器' <<< "$LAST_DETAIL")"
+done < <(head -3 "$TMP/sensors-load.txt")
+sensor_case "$(head -1 "$TMP/sensors-status.txt")"
+check "上限倒置但管理控制器明确报告过热 -> FAIL" "FAIL" "$LAST_STATUS"
 sensor_case "$(cat "$TMP/sensors-ok.txt")"
 check "全部在范围内 -> PASS" "PASS" "$LAST_STATUS"
 check "PASS 文案要报出共核对了几项" "1" \
