@@ -92,10 +92,15 @@ class DiskConsoleTests(unittest.TestCase):
                     self.assertTrue(0 < visible < 24)
                     self.assertIn(f'另有 {24-visible} 块盘，按 [v]' if lang == 'zh'
                                   else f'{24-visible} more disks. Press [v]', frame)
-                    # The countdown repaints one line with CR. Include the input and ENTER.
-                    before = frame[:frame.index('\n', frame.rindex(prompt))]
-                    self.assertLess(before.count('\n') + 1, 36, frame)
-                    for line in before.splitlines():
+                    if lang == "zh":
+                        self.assertEqual(frame.count("\n"), 35, frame)
+                        self.assertIn("\x1b[36;1H", frame)
+                        lines = frame.replace("\x1b[36;1H", "\r").splitlines()
+                    else:
+                        before = frame[:frame.index('\n', frame.rindex(prompt))]
+                        self.assertLess(before.count('\n') + 1, 36, frame)
+                        lines = before.splitlines()
+                    for line in lines:
                         width = sum(1 + (unicodedata.east_asian_width(ch) in 'WF') for ch in line)
                         self.assertLessEqual(width, cols, line)
                 if lang == 'en':
@@ -112,9 +117,10 @@ class DiskConsoleTests(unittest.TestCase):
             self.assertIn('/dev/skip10', right)
             self.assertEqual(re.findall(r'/dev/FAKE\d+', left + right),
                              [f'/dev/FAKE{i:03}' for i in range(1, 53)])
-            self.assertEqual(before.split('\r')[0], after.split('\r')[0])
+            self.assertEqual(before.split('\x1b[36;1H')[0], after.split('\x1b[36;1H')[0])
             for frame in (left, right, before, after):
-                self.assertLess(frame.count('\n'), 36, frame)
+                self.assertEqual(frame.count('\n'), 35, frame)
+                self.assertIn('\x1b[36;1H', frame)
 
     def test_listing_never_authorizes_or_bypasses_either_gate(self):
         for keys in ('v\n\n', 'vqy\nn\n', 'y\nVq\n', 'vy\nyes\n'):
@@ -188,6 +194,18 @@ python3 -c 'import fcntl,os; assert not fcntl.fcntl(0,fcntl.F_GETFL)&os.O_NONBLO
                 result = run('KLB_DISK_CJK=1; confirm_disk_write 2', inputs)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertNotIn('confirmed by operator', result.stdout)
+
+    def test_both_gates_reject_internal_whitespace_and_outer_tabs(self):
+        for invalid in ('y e s', 'ye\ts', '\ty', 'yes\t', ' \tYeS\t '):
+            for gate, inputs in ((1, f'{invalid}\nyes\n'), (2, f'y\n{invalid}\n')):
+                with self.subTest(invalid=invalid, gate=gate):
+                    result = run(disk_fixture(1), inputs)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertEqual('最终警告' in result.stdout, gate == 2)
+
+    def test_both_gates_allow_outer_ascii_spaces_and_mixed_case(self):
+        result = run(disk_fixture(1), '  YeS  \n Y \n')
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_timeout_at_either_gate_is_not_authorization(self):
         for gate in (1, 2):

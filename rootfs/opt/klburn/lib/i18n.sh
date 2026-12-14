@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# KLBurn 2.1.0 console i18n helper (zh / en on H2+ Unicode ANSI-16 + clean ASCII fallback).
+# KLBurn 2.1.1 console i18n helper (zh / en on H2+ Unicode ANSI-16 + clean ASCII fallback).
 # Pure data & string lookup; never touches hardware or emits ANSI escape sequences.
 
 # ASCII fallback mode:
@@ -109,7 +109,7 @@ ui_t() {
       scope_6_title)        printf '仅导出信息' ;;
       scope_6_desc)         printf '只读硬件清单与配置核对' ;;
       scope_note_1)         printf '[6] 仅读取硬件信息，跳过网卡自检、网络探测及压力测试。' ;;
-      scope_note_2)         printf '范围之外的部件不会测试也不参与判定，报告与目录名会标明范围。' ;;
+      scope_note_2)         printf '范围外的部件不测试、不判定，报告和目录名标明范围。' ;;
       scope_prompt)         printf '↑↓ 选择，回车确认，数字 0–6 直选；超时选全量' ;;
       dur_1_title)          printf '快速' ;;
       dur_1_desc)           printf '10 分钟（快速冒烟）' ;;
@@ -176,7 +176,7 @@ ui_t() {
       scope_5_desc)         printf 'disk stress (still asks before writing)' ;;
       scope_6_title)        printf 'INVENTORY ONLY' ;;
       scope_6_desc)         printf 'read-only hardware inventory; no active tests' ;;
-      scope_note_1)         printf '[6] skips NIC self-tests, network probes and all stress tests.' ;;
+      scope_note_1)         printf '[6] skips NIC self-tests, network probes and stress tests.' ;;
       scope_note_2)         printf 'Parts outside the chosen scope are NOT tested or judged.' ;;
       scope_prompt)         printf 'Up/Down + ENTER or 0-6. Auto-select FULL BURN-IN' ;;
       dur_1_title)          printf 'QUICK' ;;
@@ -194,9 +194,9 @@ ui_t() {
       dur_note_cpu)         printf 'CPU stress runs for the full time above.' ;;
       dur_note_mem)         printf 'Memory stress runs for the full time above.' ;;
       dur_note_gpu)         printf 'GPU stress runs for the full time above.' ;;
-      dur_note_disk)        printf 'Disk stress runs for the full time. Writes need confirmation.' ;;
-      dur_note_full_1)      printf 'CPU / memory / GPU run concurrently for the full time above.' ;;
-      dur_note_full_2)      printf 'Full burn-in skips disk writes. Choose DISK ONLY to test disks.' ;;
+      dur_note_disk)        printf 'Disk stress runs full time. Confirm writes first.' ;;
+      dur_note_full_1)      printf 'CPU / memory / GPU run together for the full time.' ;;
+      dur_note_full_2)      printf 'No disk writes. Choose DISK ONLY to test disks.' ;;
       dur_prompt)           printf 'Up/Down + ENTER or 1-6. Auto-start STANDARD' ;;
       shell_hint_1)         printf 'Root shell. Type "exit" to return to the menu.' ;;
       shell_hint_2)         printf 'Manual commands can overwrite disks. Live-system changes are temporary.' ;;
@@ -206,7 +206,7 @@ ui_t() {
       done_keys_full)       printf '[r] Reboot  [p] Power off  [s] Shell  [t] Retest  [c] Clear BMC event log' ;;
       done_keys_mem)        printf '[t] Retest  [r] Reboot  [p] Power off  [s] Shell' ;;
       done_choice)          printf 'Choice' ;;
-      cfg_prompt)           printf 'Review the configuration above.  Press any key to continue.' ;;
+      cfg_prompt)           printf 'Review configuration. Press any key to continue.' ;;
       cfg_scope_prefix)     printf 'SCOPE: ' ;;
       gpu_lost_msg)         printf '*** NO RESPONSE - card lost from the bus (see report) ***' ;;
       gpu_gsp_fail_msg)     printf '*** GPU FIRMWARE/ADAPTER FAULT (see report) ***' ;;

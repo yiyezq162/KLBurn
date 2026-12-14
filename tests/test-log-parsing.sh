@@ -860,8 +860,8 @@ check "分配要排在算缓冲区大小之后（否则缓冲区被算小一档�
 #    空闲页被打散之后，MLC 每线程 391 MiB 的缓冲区落到了别的 NUMA 节点上，
 #    双路机器整条测量都在跨 UPI，正好腰斩。
 #    **出货主报告（全量档）印的一直是低的那个数。**
-_p_mem="$(grep -n 'scope_runs bench_mem  && bench_mem_bandwidth' "$_BENCH_SH" | head -1 | cut -d: -f1)"
-_p_cpu="$(grep -n 'scope_runs bench_cpu  && bench_cpu_flops'     "$_BENCH_SH" | head -1 | cut -d: -f1)"
+_p_mem="$(grep -nE 'scope_runs bench_mem.*bench_mem_bandwidth' "$_BENCH_SH" | head -1 | cut -d: -f1)"
+_p_cpu="$(grep -nE 'scope_runs bench_cpu.*bench_cpu_flops' "$_BENCH_SH" | head -1 | cut -d: -f1)"
 _p_gpu="$(grep -n '    bench_gpu_bandwidth$'                     "$_BENCH_SH" | head -1 | cut -d: -f1)"
 check "内存带宽排在 CPU 算力之前（否则量的是被打散之后的内存）" "yes" \
       "$( [[ -n "$_p_mem" && -n "$_p_cpu" && "$_p_mem" -lt "$_p_cpu" ]] && echo yes || echo no )"

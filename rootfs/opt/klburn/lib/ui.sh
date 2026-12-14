@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# KLBurn 2.1.0 H2+ Open-Right Cold-Cyan High-Density Console TUI.
+# KLBurn 2.1.1 H2+ Open-Right Cold-Cyan High-Density Console TUI.
 #
 # Design invariants:
 #   1. Open-Right geometry: ZERO right vertical borders (left hairline only, open right + ESC[K]).
@@ -33,7 +33,6 @@ fbterm_display_init() {
     ROWS="$rows"; COLS="$cols"
   fi
   C_GRY=$'\033[1;30m'
-  (( ROWS > 1 )) && ROWS=$(( ROWS - 1 ))   # leave a row for the terminal cursor
   [[ "${KLB_FB_PALETTE_READY:-0}" == 1 ]] && return 0
   local -a rgb=(0B111B DC2626 22C55E EAB308 1C3047 A855F7 06B6D4 A8B9CE
                 5C6E86 F87171 4ADE80 FACC15 7AA2F7 C084FC 22D3EE F8FAFC)
@@ -93,6 +92,10 @@ hr2() {
 section() {
   local rail='|' w title="$*"
   _log_raw "[$(ts)] SECTION $title"
+  if [[ -n "$UI_STAGE" ]] && ! ui_is_cjk; then
+    ui_stage_log " PHASE" "$title" "$(tss)"
+    return
+  fi
   if ui_is_cjk; then
     title="$(ui_log_t "$title")"
     if [[ -n "${UI_STAGE:-}" ]]; then
@@ -107,73 +110,254 @@ section() {
   printf '%s%s%s %s%s%s\n' "${PC[sep]:-$C_GRY}" "$rail" "${PC[rst]:-$C_RST}" "${PC[sep]:-$C_GRY}" "$(_ui_repeat "$(_ui_hair)" "$(( w - 2 ))")" "${PC[rst]:-$C_RST}"
 }
 
+# 三种仪表盘共用步进器。先按显示列宽排版，最后才写入 SGR。
+_ui_python() {
+  KLB_EDITION="${KLBURN_EDITION:-full}" KLB_SKIPPED_STEPS="${UI_SKIPPED_STEPS[*]}" python3 - "$@" < <(
+    cat <<'PYCOMMON'
+import os, sys, unicodedata
+
+def columns(text):
+    return sum(1 + (unicodedata.east_asian_width(c) in "WF") for c in text)
+
+def fitted(text, width):
+    out = []
+    for ch in text:
+        if not ch.isprintable():
+            continue
+        n = columns(ch)
+        if n > width:
+            break
+        out.append(ch)
+        width -= n
+    return "".join(out) + " " * width
+
+def stepper(width, active, scope, zh, unicode, color):
+    if os.environ["KLB_EDITION"] == "mem":
+        steps = "内存采集 内存压测 压后复查 生成报告" if zh else "COLLECT BURN-IN VERIFY REPORT"
+    elif scope == "info":
+        steps = "硬件采集 配置核对 生成报告" if zh else "COLLECT REVIEW REPORT"
+    else:
+        steps = "硬件采集 基准验证 满载烤机 压后差分 生成报告" if zh else "COLLECT BENCH BURN-IN VERIFY REPORT"
+    check, arrow, rail = ("✓", "›", "▎") if unicode else ("+", ">", "|")
+    skipped = os.environ["KLB_SKIPPED_STEPS"].split()
+    for gap, compact in ((" ", False), ("", False), ("", True)):
+        parts = [] if compact else [(rail + " ", "1;36")]
+        for i, name in enumerate(steps.split(), 1):
+            if i > 1:
+                parts.append((gap + arrow + gap, "1;30"))
+            label = f"{i:02}{name}" if compact and i != active else f"{i:02} {name}"
+            if i < active and str(i) in skipped:
+                parts.append((label + gap + ("–" if unicode else "-"), "1;30"))
+            elif i < active:
+                parts.append((label + gap + check, "1;32"))
+            elif i == active:
+                parts.append(("[" + label + "]", "1;36"))
+            else:
+                parts.append((label, "1;30"))
+        room = width - sum(columns(text) for text, _ in parts)
+        if room >= 0:
+            break
+    if room < 0:
+        # 60 列的最后一步省略编号后的空格，保留所有名称。
+        parts = [(text.replace(" ", "", 1) if text.startswith("[") else text, style)
+                 for text, style in parts]
+        room += 1
+    return "".join(f"\033[{style}m{text}\033[0m" if color else text
+                   for text, style in parts) + " " * room
+PYCOMMON
+    cat
+  )
+}
+
 # 阶段屏由前台进程独占。压测子进程仍写英文日志，不能覆盖前台。
 UI_STAGE=""
+UI_SKIPPED_STEPS=()
 UI_STAGE_LINES=()
+UI_TASK_IDS=()
+declare -A UI_TASK_LABEL=() UI_TASK_STATE=() UI_TASK_TIME=() UI_TASK_NOTE=()
+
+ui_collect_stage() {
+  local -a tasks=("sys:系统与处理器|System and CPU" "mem:内存容量|Memory capacity"
+         "sensors:传感器|Sensors" "smart:硬盘 SMART|Disk SMART" "nic:网卡清单|Network adapters"
+         "ipmi:管理控制器|BMC inventory" "raid:阵列卡|RAID controllers")
+  [[ "$KLB_SCOPE" == info ]] || tasks+=("psu:电源模块|Power supplies")
+  tasks+=("gpu:显卡清单|Graphics adapters" "deep:扩展硬件信息|Extended inventory" "baseline:计数器基线|Counter baseline")
+  [[ "$KLB_SCOPE" == info ]] || tasks+=("conformance:配置一致性核对|Configuration consistency")
+  ui_stage_begin 1 "硬件采集|Hardware inventory" "${tasks[@]}"
+}
+
+ui_bench_stage() {
+  local write_ok="$1"
+  local -a tasks=()
+  scope_runs bench_mem && tasks+=("bench_mem:内存带宽|Memory bandwidth")
+  scope_runs bench_gpu && tasks+=("bench_gpu:显卡带宽与互联|GPU bandwidth and links")
+  scope_runs bench_cpu && tasks+=("bench_cpu:处理器算力|CPU performance")
+  if (( write_ok == 1 )) && scope_runs bench_disk; then tasks+=("bench_disk:硬盘读写|Disk bandwidth"); fi
+  scope_runs validate_cpu && tasks+=("val_cpu:处理器计算校验|CPU validation")
+  scope_runs validate_gpu && tasks+=("val_gpu:显卡诊断|GPU diagnostics")
+  ui_stage_begin 2 "基准验证|Benchmarks and validation" "${tasks[@]}"
+}
+
+ui_verify_stage() {
+  local -a tasks=()
+  scope_runs verify_disk && tasks+=("smart_post:硬盘 SMART 差分|SMART changes" "disk_temp:硬盘温度|Disk temperature")
+  if [[ "$KLB_SCOPE" == disk && "${DISK_CONFIRMED:-0}" == 1 ]]; then
+    tasks+=("disk_selftest:硬盘自检复查|Disk self-test review")
+  fi
+  scope_runs verify_common && tasks+=("counters:计数器快照|Counter snapshot")
+  scope_runs verify_ecc && tasks+=("ecc:内存 ECC|Memory ECC")
+  scope_runs verify_throttle && tasks+=("throttle:处理器降频|CPU throttling")
+  scope_runs verify_common && tasks+=("aer:PCIe 错误|PCIe errors" "dmesg:内核日志|Kernel log" "sel:BMC 事件|BMC events")
+  scope_runs sensors_state && tasks+=("bmc_sensors:BMC 传感器|BMC sensors")
+  if scope_runs pcie_link; then tasks+=("pcie:PCIe 链路|PCIe links"); fi
+  ui_stage_begin 4 "压后差分|Post-test verification" "${tasks[@]}"
+}
+
 ui_stage_begin() {
-  (( FBTERM_DISPLAY )) && ui_is_cjk || return 0
-  local BRAND_COMPACT=1
+  ui_is_unicode || return 0
+  local item id title="$2"
+  UI_STAGE_SCOPE="${KLB_SCOPE:-full}"
+  if [[ "${KLBURN_EDITION:-full}" == mem ]]; then UI_STAGE_SCOPE=mem; fi
   UI_STAGE="$1"
+  if [[ "$UI_STAGE" == 1 ]]; then UI_SKIPPED_STEPS=(); fi
   UI_STAGE_OWNER="$BASHPID"
   UI_STAGE_LINES=()
   UI_STAGE_WIDTH="$(panel_width)"
-  UI_STAGE_BAR="$(brand_bar "$UI_STAGE_WIDTH" "$2")"
-  _ui_stage_draw
+  UI_TASK_IDS=(); UI_TASK_LABEL=(); UI_TASK_STATE=(); UI_TASK_TIME=(); UI_TASK_NOTE=()
+  UI_TASK_CURRENT=""
+  shift 2
+  for item in "$@"; do
+    id="${item%%:*}"
+    UI_TASK_IDS+=("$id")
+    UI_TASK_LABEL[$id]="${item#*:}"
+  done
+  if ! ui_is_cjk; then title="${title#*|}"; fi
+  UI_STAGE_TITLE="${title%%|*}"
+  UI_STAGE_BAR="$(brand_bar "$UI_STAGE_WIDTH" "$UI_STAGE_TITLE")"
+  UI_STAGE_COLOR="$_PANEL_COLOR_ACTIVE"
+  ui_stage_render
 }
 
 ui_stage_end() {
   [[ -n "$UI_STAGE" ]] || return 0
   UI_STAGE=""
   UI_STAGE_LINES=()
+  UI_TASK_CURRENT=""
   screen_home
   screen_end
+}
+
+ui_stage_task() {
+  [[ -n "$UI_STAGE" && "$UI_STAGE_OWNER" == "$BASHPID" ]] || return 0
+  local id="$1" state="$2"
+  [[ -n "${UI_TASK_LABEL[$id]:-}" ]] || return 0
+  case "$state" in
+    running)
+      UI_TASK_CURRENT="$id"
+      UI_TASK_STATUS=""
+      UI_TASK_TIME[$id]="$SECONDS" ;;
+    pass|warn|fail|skip)
+      UI_TASK_TIME[$id]=$((SECONDS - ${UI_TASK_TIME[$id]:-$SECONDS}))
+      if [[ "$UI_TASK_CURRENT" == "$id" ]]; then UI_TASK_CURRENT=""; fi ;;
+    *) return 1 ;;
+  esac
+  UI_TASK_STATE[$id]="$state"
+  UI_TASK_NOTE[$id]="${3:-}"
+  # 整个阶段的每一项都跳过时，后续画面不能把它标成已执行。
+  if [[ "$state" == skip ]]; then
+    local task all_skipped=1
+    for task in "${UI_TASK_IDS[@]}"; do
+      if [[ "${UI_TASK_STATE[$task]:-pending}" != skip ]]; then all_skipped=0; break; fi
+    done
+    if (( all_skipped )); then UI_SKIPPED_STEPS+=("$UI_STAGE"); fi
+  fi
+  ui_stage_render
 }
 
 ui_stage_log() {
   [[ -n "$UI_STAGE" && "$UI_STAGE_OWNER" == "$BASHPID" ]] || return 0
   UI_STAGE_LINES+=("${3:-$(tss)}${1}  $2")
-  if (( ${#UI_STAGE_LINES[@]} > 12 )); then UI_STAGE_LINES=("${UI_STAGE_LINES[@]:1}"); fi
-  _ui_stage_draw
+  if (( ${#UI_STAGE_LINES[@]} > ROWS )); then UI_STAGE_LINES=("${UI_STAGE_LINES[@]:1}"); fi
+  ui_stage_render
 }
 
-_ui_stage_draw() {
+ui_stage_render() {
+  [[ -n "$UI_STAGE" ]] || return 0
+  if (( UI_STAGE_COLOR != _PANEL_COLOR_ACTIVE )); then
+    UI_STAGE_BAR="$(brand_bar "$UI_STAGE_WIDTH" "$UI_STAGE_TITLE")"
+    UI_STAGE_COLOR="$_PANEL_COLOR_ACTIVE"
+  fi
+  local id state secs
+  local -a tasks=()
+  for id in "${UI_TASK_IDS[@]}"; do
+    state="${UI_TASK_STATE[$id]:-pending}"
+    secs="${UI_TASK_TIME[$id]:-0}"
+    if [[ "$state" == running ]]; then secs=$((SECONDS - secs)); fi
+    tasks+=("${UI_TASK_LABEL[$id]}" "$state" "$secs" "${UI_TASK_NOTE[$id]:-}")
+  done
   screen_home
   printf '%s\n' "$UI_STAGE_BAR"
-  python3 - "$UI_STAGE_WIDTH" "$ROWS" "$UI_STAGE" "$_PANEL_COLOR_ACTIVE" \
-    "$(ui_scope_label "${KLB_SCOPE:-mem}")" "${UI_STAGE_LINES[@]}" <<'PYSTAGE'
-import sys, unicodedata
-width, rows, step, color = map(int, sys.argv[1:5])
-scope, *messages = sys.argv[5:]
-limit = min(12, max(8, rows // 3))
+  _ui_python "$UI_STAGE_WIDTH" "$ROWS" "$UI_STAGE" "$_PANEL_COLOR_ACTIVE" \
+    "$(ui_lang)" "$UI_STAGE_SCOPE" "$(ui_scope_label "$UI_STAGE_SCOPE")" \
+    "${KLB_CLOCK:-$(tss)}" "$(_ui_hair)" "$(_ui_bar_fill)" "${#UI_TASK_IDS[@]}" \
+    "${tasks[@]}" "${UI_STAGE_LINES[@]}" <<'PYSTAGE'
+w, rows, step, color = map(int, sys.argv[1:5])
+lang, scope, scope_label, clock, hair, fill = sys.argv[5:11]
+zh = lang == "zh"
+total = int(sys.argv[11])
+args = sys.argv[12:12 + total * 4]
+messages = sys.argv[12 + total * 4:]
 reset, eol = ("\033[0m", "\033[K") if color else ("", "")
 
 def paint(txt, code):
     return f"\033[{code}m{txt}{reset}" if color else txt
 
-def fit(text, cols):
-    out = []
-    for ch in text:
-        if not ch.isprintable():
-            continue
-        n = 2 if unicodedata.east_asian_width(ch) in "WF" else 1
-        if n > cols:
-            break
-        out.append(ch)
-        cols -= n
-    return "".join(out) + " " * cols
+def sides(left, right, width=w):
+    return fitted(left, width - columns(right)) + right
 
-rule = paint("―" * width, "1;30")
-steps = ["01 硬件采集", "02 满载烤机", "03 压后差分", "04 生成报告"]
-steps[step - 1] = "[" + steps[step - 1] + "]"
-frame = [rule, paint(fit("▎ " + "  ›  ".join(steps), width), "1;36"), rule]
-frame += [" " * width] * max(1, (rows - limit - 9) // 3)
-frame += [paint(fit("▎ 现场进度    " + scope, width), "1;36"), rule]
+styles = {"pending": ("○", "1;30"), "running": ("●", "44;1;36"), "pass": ("✓", "1;32"),
+          "warn": ("▲", "1;33"), "fail": ("✗", "1;31"), "skip": ("–", "1;30")}
+cells = []
+cols = 2 if w >= 100 else 1
+cw = (w - 2 * (cols - 1)) // cols
+done = 0
+current = "—"
+for label, state, secs, note in zip(*[iter(args)] * 4):
+    label = label.split("|")[0 if zh else -1]
+    icon, style = styles[state]
+    if state == "running":
+        current = label
+        note = note or ("进行中…" if zh else "Running…")
+    elif state != "pending":
+        done += 1
+    time = "" if state == "pending" else f"  {secs}s "
+    cells.append(paint(sides(f"  {icon}  {label}  {note}", time, cw), style))
+
+pct = done * 100 // total if total else 0
+filled = w * pct // 100
+rule = paint(hair * w, "1;30")
+frame = [rule, stepper(w, step, scope, zh, True, color),
+         paint(fill * filled, "1;36") + paint(hair * (w - filled), "1;30")]
+summary = (f"  {pct}% 已完成 {done}/{total} 项 · 当前：{current}" if zh else
+           f"  {pct}% complete {done}/{total} · Current: {current}")
+frame += [paint(fitted(summary, w), "1;37"), rule]
+title = ("▎ 阶段任务清单 · " if zh else "▎ Stage tasks · ") + scope_label
+count = f"已完成 {done} / {total} 项  " if zh else f"Completed {done} / {total}  "
+frame.append(paint(sides(title, count), "1;36"))
+for i in range(0, total, cols):
+    pair = cells[i:i + cols]
+    used = len(pair) * cw + 2 * (len(pair) - 1)
+    frame.append("  ".join(pair) + " " * (w - used))
+frame += [rule, paint(fitted("▎ 实时动态日志" if zh else "▎ Live activity", w), "1;36")]
 colors = {"失败": "1;31", "告警": "1;33", "通过": "1;32", "跳过": "1;30", "阶段": "1;36"}
-for line in messages[-limit:]:
-    frame.append(paint(fit("▎  " + line, width), colors.get(line[9:11], "37")))
-frame += [" " * width] * (rows - len(frame) - 2)
-frame.append(paint(fit("  KLBurn  ·  测试进行中，请勿断电或拔出 U 盘", width), "44;37"))
-sys.stdout.write("".join(line + eol + "\n" for line in frame))
+room = rows - 3 - len(frame)
+for line in messages[max(0, len(messages) - room):]:
+    frame.append(paint(fitted("▎  " + line, w), colors.get(line[9:11], "37")))
+frame += [" " * w] * (rows - len(frame) - 3)
+footer = ("  KLBurn · 测试进行中，请勿断电或拔出 U 盘" if zh else
+          "  KLBurn · Keep power and USB connected")
+frame += [rule, paint(sides(footer, clock + "  "), "44;37")]
+sys.stdout.write("\n".join(line + eol for line in frame))
 PYSTAGE
   screen_end
 }
@@ -335,6 +519,27 @@ sys.stdout.write(f"{C_SEP}{HAIR * W}{RST}{EOL}\n")
 PYBOOT
 }
 
+# 固定高度的正文区。预留末尾操作栏，避免在终端最后一行输出换行符。
+_ui_body() {
+  local body="$1" height="$2" line used=0
+  if ! ui_is_unicode; then printf '%s\n' "$body"; return; fi
+  while IFS= read -r line; do
+    (( used < height )) || break
+    printf '%s\n' "$line"
+    used=$((used + 1))
+  done <<< "$body"
+  while (( used < height )); do
+    printf '%s\n' "${PC[eol]}"
+    used=$((used + 1))
+  done
+}
+
+_ui_bottom() {
+  local LC_ALL=C.UTF-8 width="$1" label="$2"
+  printf '\033[%d;1H%s%s%s%s%s' "${ROWS:-25}" "${PC[band]}" "${PC[bright]}" \
+    "$(_ui_fit_cols "$width" "$label")" "${PC[rst]}" "${PC[eol]}"
+}
+
 # ---------------------------------------------------------------- 带倒计时的整行输入
 # read_line_countdown <变量名> <超时秒> <提示语>
 # 可选第 4 个参数为只读查看器。仅空输入时响应 v，查看时间计入原倒计时。
@@ -346,17 +551,21 @@ read_line_countdown() {
     now=$(date +%s)
     remaining=$(( timeout - (now - start) ))
     if (( remaining <= 0 )); then
-      printf '\n'
+      (( ${UI_PINNED:-0} )) || printf '\n'
       printf -v "$__var" '%s' ''
       return 1
     fi
     # 只回显末尾的可打印字符，粘贴长串或控制序列不能把警告推离视口。
     echo_text="$buf"
     if (( ${#buf} > 10 )); then echo_text="${buf: -10}"; fi
-    printf '\r\033[K%s%s [%3ds]%s %s' "$C_YEL" "$prompt" "$remaining" "$C_RST" "${echo_text//[[:cntrl:]]/}"
+    if (( ${UI_PINNED:-0} )); then
+      _ui_bottom "$w" "$prompt [${remaining}s] ${echo_text//[[:cntrl:]]/}"
+    else
+      printf '\r\033[K%s%s [%3ds]%s %s' "$C_YEL" "$prompt" "$remaining" "$C_RST" "${echo_text//[[:cntrl:]]/}"
+    fi
     if IFS= read -r -s -t 1 -n 1 ch; then
       case "$ch" in
-        '')            printf '\n'; printf -v "$__var" '%s' "$buf"; return 0 ;;
+        '')            (( ${UI_PINNED:-0} )) || printf '\n'; printf -v "$__var" '%s' "$buf"; return 0 ;;
         $'\177'|$'\b') buf="${buf%?}" ;;
         v|V)
           if [[ -n "$viewer" && -z "$buf" ]]; then
@@ -380,10 +589,11 @@ menu_pick() {
   while :; do
     now=$(date +%s)
     remaining=$(( timeout - (now - start) ))
-    if (( remaining <= 0 )); then printf '\n' >&2; printf '%s' "$default_key"; return 0; fi
-    if ui_is_cjk; then
-      printf '\r\033[K  %s%s（%2ds）%s' "$C_YEL" "$hint" "$remaining" "$C_RST" >&2
-    else
+    if ui_is_unicode; then
+      _ui_bottom "$(panel_width)" "  $hint  [${remaining}s]" >&2
+    fi
+    if (( remaining <= 0 )); then ui_is_unicode || printf '\n' >&2; printf '%s' "$default_key"; return 0; fi
+    if ! ui_is_unicode; then
       printf '\r\033[K  %s%s in %2ds%s' "$C_YEL" "$hint" "$remaining" "$C_RST" >&2
     fi
     if IFS= read -r -s -t 1 -n 1 key; then
@@ -391,8 +601,8 @@ menu_pick() {
       case "$seq" in
         "")
           case "$key" in
-            [0-9]) (( key >= minkey && key <= maxkey )) && { printf '\n' >&2; printf '%s' "$key"; return 0; } ;;
-            ''|$'\r') printf '\n' >&2; printf '%s' "$selected"; return 0 ;;
+            [0-9]) (( key >= minkey && key <= maxkey )) && { ui_is_unicode || printf '\n' >&2; printf '%s' "$key"; return 0; } ;;
+            ''|$'\r') ui_is_unicode || printf '\n' >&2; printf '%s' "$selected"; return 0 ;;
             $'\033') seq=esc ;;
           esac
           ;;
@@ -422,7 +632,7 @@ menu_pick() {
 
 # 只变更选项行首的指针，避免把说明里的 [6] 当作可选行。
 _menu_draw() {
-  local frame="$1" selected="$2" line plain
+  local frame="$1" selected="$2" line plain body=""
   local sgr=$'\033''\[[0-9;]*[mK]'
   screen_home
   screen_end
@@ -436,8 +646,9 @@ _menu_draw() {
         line="${PC[band]}${line//"${PC[rst]}"/"${PC[rst]}${PC[band]}"}${PC[rst]}${PC[eol]}"
       fi
     fi
-    printf '%s\n' "$line"
+    body+="$line"$'\n'
   done <<< "$frame"
+  _ui_body "${body%$'\n'}" "$((ROWS - 1))"
 }
 
 _gpu_preload_status() {
@@ -480,6 +691,7 @@ _gpu_preload_status() {
 # 启动菜单和收尾菜单共用；直接接控制台，不能放进命令替换或日志管道。
 maintenance_shell() {
   ui_stage_end
+  ui_is_unicode && screen_home
   _gpu_preload_status
   printf '  %s\n' "$(ui_t shell_hint_1)"
   printf '  %s\n' "$(ui_t shell_hint_2)"
@@ -588,7 +800,7 @@ sys.stdout.write(
 sys.stdout.write(f"{EOL}\n")
 sys.stdout.write(f"{C_RAIL_DIM}{RAIL}{RST} {C_SLV}现场说明{RST}{EOL}\n")
 sys.stdout.write(f"{C_RAIL_DIM}{RAIL}{RST}   {C_DIM}{MID}{RST} {C_SLV}[6] 仅读取硬件信息，跳过网卡自检、网络探测及压力测试。{RST}{EOL}\n")
-sys.stdout.write(f"{C_RAIL_DIM}{RAIL}{RST}   {C_DIM}{MID}{RST} {C_SLV}范围之外的部件不会测试也不参与判定，报告与目录名会标明范围。{RST}{EOL}\n")
+sys.stdout.write(f"{C_RAIL_DIM}{RAIL}{RST}   {C_DIM}{MID}{RST} {C_SLV}范围外的部件不测试、不判定，报告和目录名标明范围。{RST}{EOL}\n")
 emit_rule()
 PY
 }
@@ -717,14 +929,14 @@ select_scope() {
         printf '\n'
         box_row3 "$w" "$(ui_t sec_select_scope)" "" 'Default: [1] FULL BURN-IN'
         box_sep "$w"
-        printf '   %s[1]%s  FULL BURN-IN     CPU, memory and GPU stress; no disk writes\n' "$C_CYN$C_BLD" "$C_RST"
+        printf '   %s[1]%s  FULL BURN-IN     CPU, memory, GPU; no disk writes\n' "$C_CYN$C_BLD" "$C_RST"
         printf '   %s[2]%s  CPU ONLY         CPU stress + computation validation\n'             "$C_CYN$C_BLD" "$C_RST"
         printf '   %s[3]%s  MEMORY ONLY      memory stress + ECC re-check\n'                    "$C_CYN$C_BLD" "$C_RST"
         printf '   %s[4]%s  GPU ONLY         GPU stress + vendor diagnostics\n'                 "$C_CYN$C_BLD" "$C_RST"
-        printf '   %s[5]%s  DISK ONLY        disk stress (still asks before writing)\n'         "$C_CYN$C_BLD" "$C_RST"
-        printf '   %s[6]%s  INVENTORY ONLY   read-only hardware inventory; no active tests\n'   "$C_CYN$C_BLD" "$C_RST"
+        printf '   %s[5]%s  DISK ONLY        disk stress; asks before writing\n'         "$C_CYN$C_BLD" "$C_RST"
+        printf '   %s[6]%s  INVENTORY ONLY   read-only inventory; no tests\n'   "$C_CYN$C_BLD" "$C_RST"
         box_sep "$w"
-        printf '   %s[0]%s  SHELL            root command line; exit returns to this menu\n'       "$C_GRY" "$C_RST"
+        printf '   %s[0]%s  SHELL            root shell; exit to return\n'       "$C_GRY" "$C_RST"
         printf '\n'
         printf '   %s%s%s\n' "$C_GRY" "$(ui_t scope_note_1)" "$C_RST"
         printf '   %s%s%s\n' "$C_GRY" "$(ui_t scope_note_2)" "$C_RST"
@@ -732,13 +944,16 @@ select_scope() {
       fi
     )"
     _menu_draw "$frame" 1
-    chosen="$(menu_pick 1 "${SCOPE_MENU_TIMEOUT:-60}" 6 "$(ui_t scope_prompt)" 0 "$frame")"
+    {
+      chosen="$(menu_pick 1 "${SCOPE_MENU_TIMEOUT:-60}" 6 "$(ui_t scope_prompt)" 0 "$frame" 2>&3)"
+    } 3>&1
 
     case "$chosen" in
       0) maintenance_shell; continue ;;
       2) KLB_SCOPE="cpu"  ;; 3) KLB_SCOPE="mem"  ;; 4) KLB_SCOPE="gpu" ;;
       5) KLB_SCOPE="disk" ;; 6) KLB_SCOPE="info" ;; *) KLB_SCOPE="full" ;;
     esac
+    ui_is_unicode && return 0
     printf '  %s==> %s%s\n\n' "$C_CYN$C_BLD" "$(ui_scope_label "$KLB_SCOPE")" "$C_RST"
     return 0
   done
@@ -780,7 +995,9 @@ select_duration() {
     fi
   )"
   _menu_draw "$frame" 2
-  chosen="$(menu_pick 2 "${DURATION_MENU_TIMEOUT:-30}" 6 "$(ui_t dur_prompt)" 1 "$frame")"
+  {
+    chosen="$(menu_pick 2 "${DURATION_MENU_TIMEOUT:-30}" 6 "$(ui_t dur_prompt)" 1 "$frame" 2>&3)"
+  } 3>&1
 
   _select_duration_apply "$chosen"
 }
@@ -796,10 +1013,7 @@ _select_duration_apply() {
     6) DURATION_PROFILE="ENDURANCE"; DURATION_SECONDS=28800 ;;
     *) DURATION_PROFILE="STANDARD";  DURATION_SECONDS=1800 ;;
   esac
-  if ui_is_cjk; then
-    printf '  %s==> %s（压测时长 %s）%s\n\n' "$C_CYN$C_BLD" "$(ui_profile_label "$DURATION_PROFILE")" "$(fmt_dur "$DURATION_SECONDS")" "$C_RST"
-    return
-  fi
+  ui_is_unicode && return 0
   printf '  %s==> %s (%s total stress time)%s\n\n' \
     "$C_CYN$C_BLD" "$DURATION_PROFILE" "$(fmt_dur "$DURATION_SECONDS")" "$C_RST"
 }
@@ -1254,11 +1468,10 @@ completion_footer() {
   w="$(panel_width)"
   keys="$(ui_t "done_keys_${kind}")"
   if ui_is_unicode; then
-    if (( ${ROWS:-25} >= 28 )); then
-      printf '%s\n' "${PC[eol]-}"
-    fi
     box_rule "$w"
-    if (( w < 76 )) && [[ "$kind" == full ]] && ! ui_is_cjk; then
+    if (( w < 66 )) && [[ "$kind" == full ]] && ui_is_cjk; then
+      keys="[r] 重启  [p] 关机  [s] 维护  [t] 重测  [c] 清 SEL"
+    elif (( w < 76 )) && [[ "$kind" == full ]] && ! ui_is_cjk; then
       keys="[r] Reboot  [p] Off  [s] Shell  [t] Retest  [c] Clear SEL"
     fi
     keys="$(_ui_fit_cols "$w" "  $keys")"
@@ -1353,7 +1566,7 @@ panel_width() {
   if (( FBTERM_DISPLAY )); then
     (( w >= 100 )) && w=$((w - 2))
   else
-    (( w < 80 )) && w=80
+    if (( w < 80 )) && ! ui_is_unicode; then w=80; fi
     (( w > 120 )) && w=120
   fi
   printf '%s' "$w"
@@ -1389,7 +1602,7 @@ panel_palette() {
   (( on )) || return 0
   [[ -n "${C_RST:-}" ]] || return 0
   _PANEL_COLOR_ACTIVE=1
-  (( FBTERM_DISPLAY )) && PC[band]=$'\033[44m'
+  ui_is_unicode && PC[band]=$'\033[44m'
   PC[eol]=$'\033[K'
   PC[rst]="$C_RST"
   PC[brand]="$C_CYN$C_BLD"
@@ -1518,7 +1731,7 @@ fi
 
 : "${BRAND_COMPACT:=0}"
 brand_rows() {
-  if (( FBTERM_DISPLAY || ROWS < 28 || BRAND_COMPACT )); then printf 1
+  if (( FBTERM_DISPLAY || ROWS < 28 || BRAND_COMPACT )) || ui_is_unicode; then printf 1
   else printf '%s' $(( ${#_BRAND_ART[@]} + 1 )); fi
 }
 
@@ -1855,7 +2068,7 @@ dash_progress() {
 
 # dash_telemetry_panel <宽> <telemetry.json路径> [右侧文字/档位] [已用秒] [总秒]
 # 纯函数渲染器：把 telemetry.json 渲染成 TRUE H2+ Open-Right Cold-Cyan 2-Column ANSI-16 驾驶舱
-# （忠实还原 H2+ 批准视觉规范：顶栏 + 4步阶段步进与━进度条 + >=100列双列 CPU|内存 与 供电|总线存储 +
+# （忠实还原 H2+ 批准视觉规范：顶栏 + 5步阶段步进与━进度条 + >=100列双列 CPU|内存 与 供电|总线存储 +
 #  全宽 GPU BDF 遥测表 + 底部事件轨；zh 100% 纯中文 / en 100% 纯英文；仅 ASCII 模式启用纯 ASCII 回退）。
 # 绝不输出任何上传/内部报告/补传队列/Stage 2 字样；同步状态仅在 upload.enabled==true 时于顶栏隐蔽显示。
 dash_telemetry_panel() {
@@ -1879,7 +2092,7 @@ dash_telemetry_panel() {
   KLB_FBTERM_GLYPHS="${FBTERM_DISPLAY:-0}" \
   KLB_COLOR="$c_mode" \
   KLB_PRODUCT="${PRODUCT_NAME:-KLBurn}" \
-  KLB_VERSION="${KLBURN_VERSION:-2.1.0}" \
+  KLB_VERSION="${KLBURN_VERSION:-2.1.1}" \
   KLB_SERIAL="${KLB_SERIAL:-${MACHINE_SERIAL:-${SERIAL:-}}}" \
   KLB_CLOCK="${KLB_CLOCK:-}" \
   KLB_USB_OK="${KLB_USB_OK:-${DATA_OK:-1}}" \
@@ -1888,7 +2101,7 @@ dash_telemetry_panel() {
   KLB_GPU_WARN="${GPU_TEMP_WARN:-90}" \
   KLB_GPU_FAIL="${GPU_TEMP_FAIL:-95}" \
   KLB_GPU_MAX="${DASH_GPU_MAX:-8}" \
-  python3 - <<'PY'
+  _ui_python <<'PY'
 import datetime
 import json
 import os
@@ -1907,7 +2120,7 @@ UNICODE = os.environ.get("KLB_UNICODE", "0") == "1"
 FBTERM_GLYPHS = UNICODE and (os.environ.get("KLB_FBTERM_GLYPHS", "0") == "1")
 COLOR = os.environ.get("KLB_COLOR", "0") == "1"
 PRODUCT = os.environ.get("KLB_PRODUCT", "KLBurn")
-VERSION = os.environ.get("KLB_VERSION", "2.1.0")
+VERSION = os.environ.get("KLB_VERSION", "2.1.1")
 ENV_SERIAL = os.environ.get("KLB_SERIAL", "").strip()
 ENV_CLOCK = os.environ.get("KLB_CLOCK", "").strip()
 USB_OK = os.environ.get("KLB_USB_OK", "1") == "1"
@@ -1920,8 +2133,11 @@ GPU_MAX = int(os.environ.get("KLB_GPU_MAX", "8"))
 ZH = (LANG == "zh" and UNICODE)
 WIDE = (W >= 100)
 
-with open(TF, "r", encoding="utf-8", errors="replace") as f:
-    data = json.load(f)
+try:
+    with open(TF, "r", encoding="utf-8") as f:
+        data = json.load(f)
+except (OSError, json.JSONDecodeError, ValueError):
+    sys.exit(1)
 
 if not isinstance(data, dict):
     sys.exit(1)
@@ -2059,7 +2275,7 @@ def render_spans(spans):
 frame = []
 def emit(spans, band=False):
     row = render_spans(fit_spans(spans, W))
-    if band and FBTERM_GLYPHS and COLOR:
+    if band and UNICODE and COLOR:
         bg = "\033[44m"
         row = bg + row.removesuffix(EOL).replace(RST, RST + bg) + RST + EOL
     frame.append(row)
@@ -2202,14 +2418,18 @@ state_raw = str(data.get("state") or "running").strip().lower()
 scope_raw = str(data.get("scope") or "full").strip().lower()
 
 PHASE_MAP = {
-    "init": 0, "collect": 0, "inventory": 0, "check": 0, "review": 0,
-    "burn": 1, "stress": 1, "disk": 1, "bench": 1,
-    "verify": 2,
-    "report": 3, "complete": 3, "done": 3,
+    "init": 1, "collect": 1, "inventory": 1, "check": 2, "review": 2,
+    "baseline": 2, "bench": 2, "burn": 3, "stress": 3, "disk": 3,
+    "verify": 4, "report": 5, "complete": 5, "done": 5,
 }
-phase_idx = PHASE_MAP.get(phase_raw, 1)
+phase_idx = PHASE_MAP.get(phase_raw, 3)
+active = phase_idx
+if os.environ["KLB_EDITION"] == "mem":
+    active = max(1, phase_idx - 1)
+elif scope_raw == "info":
+    active = min(3, phase_idx)
 if state_raw in ("complete", "done"):
-    phase_idx = 3
+    active = 6
 
 cpus = [c for c in (data.get("cpu") or []) if isinstance(c, dict)]
 gpus = [g for g in (data.get("gpu") or []) if isinstance(g, dict) and g.get("bdf")]
@@ -2348,41 +2568,14 @@ else:
     if data.get("progress_pct") is not None:
         pct = max(0, min(100, int(float(data["progress_pct"]))))
     else:
-        pct = [20, 65, 88, 100][phase_idx]
+        pct = 100 if active == 6 else 0
     burn_clock = ""
-    if ZH:
-        rem_txt = "  " + ["采集中", "满载烤机中", "压后差分中", "测试完成"][phase_idx]
-    else:
-        rem_txt = "  " + ["COLLECTING", "BURN-IN ACTIVE", "VERIFYING", "COMPLETE"][phase_idx]
+    names = (["采集中", "基准验证中", "满载烤机中", "压后差分中", "生成报告中"] if ZH else
+             ["COLLECTING", "BENCHMARKING", "BURN-IN ACTIVE", "VERIFYING", "REPORTING"])
+    rem_txt = "  " + (("测试完成" if ZH else "COMPLETE") if active == 6 else names[phase_idx - 1])
 
-if ZH:
-    steps = [
-        ("01 硬件采集", True),
-        (f"02 满载烤机{burn_clock}", False),
-        ("03 压后差分", False),
-        ("04 生成报告", False),
-    ]
-else:
-    steps = [
-        ("01 COLLECT", True),
-        (f"02 BURN-IN{burn_clock}", False),
-        ("03 VERIFY", False),
-        ("04 REPORT", False),
-    ]
-
-step_spans = [(" ", "")]
-for i, (stxt, _) in enumerate(steps):
-    if i > 0:
-        step_spans.append((f" {ARROW} ", "dim"))
-    if i < phase_idx or (state_raw in ("complete", "done") and i <= phase_idx):
-        step_spans.append((f"{stxt} {CHK}", "ok"))
-    elif i == phase_idx:
-        step_spans.append((stxt, "brand"))
-    else:
-        step_spans.append((stxt, "dim"))
-
-emit_row(step_spans, "rail")
-
+frame.append(stepper(W, active, scope_raw, ZH, UNICODE, COLOR) + EOL)
+rem_txt = burn_clock + rem_txt
 pct_txt = f"  {pct:d}%"
 bar_w = W - 3 - dw(pct_txt) - dw(rem_txt)
 filled_n = max(0, min(bar_w, int(round(bar_w * pct / 100.0))))
@@ -3128,28 +3321,38 @@ if len(frame) + 2 > ROWS:
         plain = re.sub(r"\033\[[0-9;]*[mK]", "", frame[idx])
         if not plain.strip(" " + HAIR + RAIL):
             del frame[idx]
-if len(frame) >= ROWS:
-    frame = frame[:ROWS-1]
+if len(frame) > ROWS - 2:
+    frame = frame[:ROWS - 2]
     emit([("  更多读数见报告" if ZH else "  More readings in report", "dim")])
 else:
-    tall = ROWS >= 35
-    footer = FBTERM_GLYPHS and len(frame) + 2 < ROWS
-    ev_limit = (8 if ROWS >= 40 else 6) if tall else (3 if WIDE else 2)
-    n_events = min(len(clean_events), ev_limit, max(0, ROWS - len(frame) - 1 - int(footer)))
-    if tall and len(frame) + n_events + 1 + int(footer) < ROWS:
-        emit_blank()
     emit_rule()
+    n_events = min(len(clean_events), ROWS - len(frame) - 1)
     if n_events:
         for ev_ts, st, st_disp, label in clean_events[-n_events:]:
             ecol = {"FAIL": "bad", "WARN": "warn", "PASS": "ok"}.get(st, "dim")
             emit([(f" {ev_ts}  ", "dim"), (f"[{st_disp}]  ", ecol), (label, "bad" if st == "FAIL" else "val")])
-    if footer:
-        while len(frame) < ROWS - 1:
-            emit_blank()
-        emit(lr_spans([("  KLBurn  ·  现场监测" if ZH else "  KLBurn  ·  LIVE MONITOR", "label")],
-                      [("完整结果见报告  " if ZH else "See report for details  ", "label")], W), band=True)
-sys.stdout.write("\n".join(frame) + "\n")
+while len(frame) < ROWS - 1:
+    emit_blank()
+mid = " · " if UNICODE else " - "
+emit(lr_spans([("  KLBurn" + mid + ("现场监测" if ZH else "LIVE MONITOR"), "label")],
+              [("完整结果见报告  " if ZH else "See report for details  ", "label")], W), band=True)
+sys.stdout.write("\n".join(frame))
 PY
+}
+
+# 无遥测文件时的压测仪表盘与硬盘仪表盘共用进度和底栏。
+_ui_burn_progress() {
+  _ui_python "$1" "$(ui_lang)" "$_PANEL_COLOR_ACTIVE" <<'PYBURN'
+print(stepper(int(sys.argv[1]), 3, "full", sys.argv[2] == "zh", True, int(sys.argv[3])))
+PYBURN
+  dash_progress "$@"
+}
+
+_ui_burn_footer() {
+  local w="$1" footer="  KLBurn · Keep power and USB connected"
+  ui_is_cjk && footer="  KLBurn · 测试进行中，请勿断电或拔出 U 盘"
+  box_rule "$w"
+  printf '%s%s%s%s%s' "${PC[band]}" "${PC[bright]}" "$(_ui_fit_cols "$w" "$footer")" "${PC[rst]}" "${PC[eol]}"
 }
 
 # ---------------------------------------------------------------- 仪表盘：整屏
@@ -3219,44 +3422,54 @@ dash_burn() {
   if ui_is_cjk; then right="$(ui_profile_label "$right")"; fi
   brand_bar "$w" "$right"
   box_rule "$w"
-  box_row3 "$w" "" "$phase" ""
-  box_rule "$w"
-  dash_cpu_rows "$w" "${cpu_data%$'\n'}"
-  box_sep "$w"
-  local ecolor="none"
-  if   [[ "$ue" =~ ^[0-9]+$ ]] && (( ue > 0 )); then ecolor="bad"
-  elif [[ "$ce" =~ ^[0-9]+$ ]] && (( ce > 0 )); then ecolor="warn"
-  elif [[ "$ce" =~ ^[0-9]+$ && "$ue" =~ ^[0-9]+$ ]]; then ecolor="ok"
-  fi
-  if ui_is_cjk; then
-    box_row "$w" "  内存   ${memline/Used/已用}    ECC  可纠 $ce / 不可纠 $ue" "$ecolor"
-  else
-    box_row "$w" "$(printf '  MEMORY   %-26s ECC  CE %s / UE %s' "$memline" "$ce" "$ue")" "$ecolor"
-  fi
+  if ui_is_unicode; then _ui_burn_progress "$w" "$elapsed" "$total"; fi
+  local metrics
+  metrics="$(
+    box_row3 "$w" "" "$phase" ""
+    box_rule "$w"
+    dash_cpu_rows "$w" "${cpu_data%$'\n'}"
+    box_sep "$w"
+    local ecolor="none"
+    if   [[ "$ue" =~ ^[0-9]+$ ]] && (( ue > 0 )); then ecolor="bad"
+    elif [[ "$ce" =~ ^[0-9]+$ ]] && (( ce > 0 )); then ecolor="warn"
+    elif [[ "$ce" =~ ^[0-9]+$ && "$ue" =~ ^[0-9]+$ ]]; then ecolor="ok"
+    fi
+    if ui_is_cjk; then
+      box_row "$w" "  内存   ${memline/Used/已用}    ECC  可纠 $ce / 不可纠 $ue" "$ecolor"
+    else
+      box_row "$w" "$(printf '  MEMORY   %-26s ECC  CE %s / UE %s' "$memline" "$ce" "$ue")" "$ecolor"
+    fi
 
-  local ncolor="none"
-  if   (( nic_up > 0 ));  then ncolor="ok"
-  elif (( nic_all > 0 )); then ncolor="dim"
+    local ncolor="none"
+    if   (( nic_up > 0 ));  then ncolor="ok"
+    elif (( nic_all > 0 )); then ncolor="dim"
+    fi
+    if ui_is_cjk; then box_row "$w" "  网络   $nic_all 个网口，$nic_up 个已连接" "$ncolor"
+    else box_row "$w" "$(printf '  NETWORK  %d ports, %d up' "$nic_all" "$nic_up")" "$ncolor"; fi
+    if [[ -n "$gpu_data" ]]; then
+      box_sep "$w"
+      dash_gpu_rows "$w" "${gpu_data%$'\n'}"
+    elif (( gpu_gone == 1 )); then
+      box_sep "$w"
+      box_row "$w" "  GPU      $(ui_t gpu_lost_msg)" bad
+    fi
+  )"
+  if ui_is_unicode; then
+    _ui_body "$metrics" "$((ROWS - 7))"
+    _ui_burn_footer "$w"
+  else
+    printf '%s\n' "$metrics"
+    box_rule "$w"
+    dash_progress "$w" "$elapsed" "$total"
+    box_rule "$w"
   fi
-  if ui_is_cjk; then box_row "$w" "  网络   $nic_all 个网口，$nic_up 个已连接" "$ncolor"
-  else box_row "$w" "$(printf '  NETWORK  %d ports, %d up' "$nic_all" "$nic_up")" "$ncolor"; fi
-  if [[ -n "$gpu_data" ]]; then
-    box_sep "$w"
-    dash_gpu_rows "$w" "${gpu_data%$'\n'}"
-  elif (( gpu_gone == 1 )); then
-    box_sep "$w"
-    box_row "$w" "  GPU      $(ui_t gpu_lost_msg)" bad
-  fi
-  box_rule "$w"
-  dash_progress "$w" "$elapsed" "$total"
-  box_rule "$w"
   screen_end
 }
 
 # dash_disk <宽> <抬头右侧> <阶段名> <已用秒> <总秒>
 dash_disk() {
   local w="$1" right="$2" phase="$3" elapsed="$4" total="$5"
-  local data="" name rd wr iops d base
+  local data="" name rd wr iops d base read_sum=0 write_sum=0 io_sum=0
   while read -r name rd wr iops; do
     [[ -n "$name" ]] || continue
     local wanted=0
@@ -3265,6 +3478,9 @@ dash_disk() {
       [[ "$base" == "$name" ]] && { wanted=1; break; }
     done
     (( wanted )) || continue
+    read_sum=$((read_sum + rd))
+    write_sum=$((write_sum + wr))
+    io_sum=$((io_sum + iops))
     data+="${name}|${rd}|${wr}|${iops}|$(disk_temp_c "$name")"$'\n'
   done < <(disk_io_rates)
 
@@ -3277,16 +3493,46 @@ dash_disk() {
   if ui_is_cjk; then right="$(ui_profile_label "$right")"; fi
   brand_bar "$w" "$right"
   box_rule "$w"
-  box_row3 "$w" "" "$phase" ""
-  box_rule "$w"
-  if [[ -n "$data" ]]; then
-    dash_disk_rows "$w" "${data%$'\n'}"
+  if ui_is_unicode; then
+    _ui_burn_progress "$w" "$elapsed" "$total"
+    local -a disks=()
+    if [[ -n "$data" ]]; then mapfile -t disks <<< "${data%$'\n'}"; fi
+    local count="${#disks[@]}" limit=$((ROWS - 11)) start=0 summary
+    if (( count > limit )); then start=$((elapsed / 6 % ((count + limit - 1) / limit) * limit)); fi
+    local last=$((start + limit))
+    (( last > count )) && last=$count
+    if ui_is_cjk; then
+      summary="共 $count 块硬盘"
+    else
+      summary="$count disks"
+    fi
+    if (( count > limit )); then summary+="  [$((start + 1))-$last]"; fi
+    box_row3 "$w" "  $phase" "" "$summary"
+    box_rule "$w"
+    if (( count )); then
+      printf -v data '%s\n' "${disks[@]:start:limit}"
+      _ui_body "$(dash_disk_rows "$w" "${data%$'\n'}")" "$((ROWS - 10))"
+      if ui_is_cjk; then
+        box_row3 "$w" "读 $read_sum MB/s" "写 $write_sum MB/s" "$io_sum IOPS"
+      else
+        box_row3 "$w" "R $read_sum MB/s" "W $write_sum MB/s" "$io_sum IOPS"
+      fi
+    else
+      _ui_body "$(box_row "$w" "  $(ui_t disk_warming_msg)")" "$((ROWS - 9))"
+    fi
+    _ui_burn_footer "$w"
   else
-    box_row "$w" "  $(ui_t disk_warming_msg)"
+    box_row3 "$w" "" "$phase" ""
+    box_rule "$w"
+    if [[ -n "$data" ]]; then
+      dash_disk_rows "$w" "${data%$'\n'}"
+    else
+      box_row "$w" "  $(ui_t disk_warming_msg)"
+    fi
+    box_rule "$w"
+    dash_progress "$w" "$elapsed" "$total"
+    box_rule "$w"
   fi
-  box_rule "$w"
-  dash_progress "$w" "$elapsed" "$total"
-  box_rule "$w"
   screen_end
 }
 
@@ -3347,15 +3593,19 @@ cfg_panel() {
   local rowcolor title more
   local -A headings=([SYSTEM]=系统 [CPU]=处理器 [MEMORY]=内存 [STORAGE]=存储 [NETWORK]=网卡 [GPU]=显卡 [PLATFORM]=平台)
   for i in "${!_CFG_TITLES[@]}"; do
-    (( i > 0 )) && box_sep "$w"
+    (( i > 0 && ! ${cfg_compact:-0} )) && box_sep "$w"
     title="${_CFG_TITLES[i]}"
     if ui_is_cjk; then title="${headings[$title]:-$title}"; fi
+    if (( ${cfg_compact:-0} && _CFG_SHOWN[i] < _CFG_ORIG[i] )); then
+      title+="  (${_CFG_SHOWN[i]}/${_CFG_ORIG[i]})"
+    fi
     box_row "$w" "  $title" hdr
     n=0
     while IFS= read -r line; do
       [[ -n "$line" ]] || continue
       n=$(( n + 1 ))
       if (( _CFG_SHOWN[i] < _CFG_ORIG[i] && n > _CFG_SHOWN[i] )); then
+        (( ${cfg_compact:-0} )) && break
         more=$(( _CFG_ORIG[i] - _CFG_SHOWN[i] ))
         if ui_is_cjk; then box_row "$w" "    另有 $more 项，详见报告" dim
         else box_row "$w" "    ... and $more more (all included in the report)" dim; fi
@@ -3567,6 +3817,8 @@ cfg_platform_body() {
 # ---------------------------------------------------------------- 整屏 + 倒计时
 config_review() {
   ui_stage_end
+  local UI_PINNED=0 cfg_compact=0
+  ui_is_unicode && UI_PINNED=1
   local timeout="${1:-60}" w; w="$(panel_width)"
 
   cfg_reset
@@ -3598,19 +3850,24 @@ config_review() {
   ) > "$RAW_DIR/config-review.txt" 2>/dev/null || true
 
   info "Configuration review: ${#_CFG_TITLES[@]} sections, ${timeout}s (any key continues)"
+  if (( UI_PINNED && $(_cfg_height) + 2 > ROWS )); then cfg_compact=1; fi
   screen_home
-  cfg_panel "$w" "$stamp"
+  _ui_body "$(cfg_panel "$w" "$stamp")" "$((ROWS - 1))"
   screen_end
 
   local start now remaining key
   start=$(date +%s)
   while :; do
     now=$(date +%s); remaining=$(( timeout - (now - start) ))
-    (( remaining <= 0 )) && { printf '\n'; break; }
-    printf '\r\033[K      %s   [%2ds]' "$(ui_t cfg_prompt)" "$remaining"
-    if IFS= read -r -s -t 1 -n 1 key; then printf '\n'; break; fi
+    if (( UI_PINNED )); then
+      _ui_bottom "$w" "  $(ui_t cfg_prompt)  [${remaining}s]"
+    fi
+    (( remaining <= 0 )) && break
+    if (( ! UI_PINNED )); then printf '\r\033[K      %s   [%2ds]' "$(ui_t cfg_prompt)" "$remaining"; fi
+    if IFS= read -r -s -t 1 -n 1 key; then break; fi
   done
 
+  (( UI_PINNED )) || printf '\n'
   ok "Configuration review done"
   return 0
 }
@@ -3626,7 +3883,7 @@ progress_bar_concurrent() {
 
   cpu_pkg_busy_pct >/dev/null 2>&1 || true
 
-  local now elapsed alive p
+  local now elapsed alive p frame
   while :; do
     alive=0
     for p in "${pids[@]}"; do
@@ -3634,9 +3891,10 @@ progress_bar_concurrent() {
     done
     now=$(date +%s); elapsed=$(( now - start ))
 
-    if [[ -r "$tf" ]]; then
+    if (( alive == 0 )); then elapsed="$total"; fi
+    if frame="$(dash_telemetry_panel "$w" "$tf" "${DURATION_PROFILE:-}" "$elapsed" "$total")"; then
       screen_home
-      dash_telemetry_panel "$w" "$tf" "${DURATION_PROFILE:-}" "$elapsed" "$total"
+      printf '%s' "$frame"
       screen_end
     else
       dash_burn "$w" "${DURATION_PROFILE:-}" "$(ui_t hdr_burn_in)  $label" "$elapsed" "$total"
@@ -3645,13 +3903,7 @@ progress_bar_concurrent() {
     (( alive == 0 )) && break
     sleep 2
   done
-  if [[ -r "$tf" ]]; then
-    screen_home
-    dash_telemetry_panel "$w" "$tf" "${DURATION_PROFILE:-}" "$total" "$total"
-    screen_end
-  else
-    dash_burn "$w" "${DURATION_PROFILE:-}" "$(ui_t hdr_burn_in)  $label" "$total" "$total"
-  fi
+  if ui_is_unicode; then screen_home; fi
 }
 
 run_disk_with_dashboard() {
@@ -3668,6 +3920,7 @@ run_disk_with_dashboard() {
     sleep 2
   done
   dash_disk "$w" "${DURATION_PROFILE:-}" "$(ui_t hdr_disk_stress)  $label" "$total" "$total"
+  ui_is_unicode && screen_home
   wait "$pid"
   return $?
 }

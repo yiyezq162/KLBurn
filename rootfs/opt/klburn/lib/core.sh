@@ -53,6 +53,21 @@ _log_message() {
     text="$(printf '%s' "$text" | LC_ALL=C tr -cd '\40-\176')"
   fi
   _log_raw "[$stamp] $raw_level $text"
+  [[ "${UI_PINNED:-0}" != 1 ]] || return 0
+  # 清单汇总当前任务的消息，失败和告警优先，仅跳过时显示跳过。
+  if [[ -n "${UI_TASK_CURRENT:-}" ]]; then
+    case "${4:-$level}:${UI_TASK_STATUS:-}" in
+      FAIL:*) UI_TASK_STATUS=fail ;;
+      WARN:fail) ;;
+      WARN:*) UI_TASK_STATUS=warn ;;
+      OK:|OK:skip) UI_TASK_STATUS=pass ;;
+      SKIP:) UI_TASK_STATUS=skip ;;
+    esac
+  fi
+  if [[ -n "${UI_STAGE:-}" ]] && ! ui_is_cjk; then
+    ui_stage_log " $level" "$text" "${stamp##* }"
+    return
+  fi
   if [[ "${KLBURN_LANG:-en}" == zh ]] && declare -F ui_is_cjk >/dev/null && ui_is_cjk; then
     if [[ -n "$result_name" ]]; then
       text="$result_name"
@@ -234,6 +249,19 @@ result_add() {
     "$ST_SKIP") _log_message INFO "$id: SKIPPED" "$name" SKIP ;;
     *)          _log_message WARN "$id" "$name" ;;
   esac
+}
+
+# 在真实调用边界切换清单。无界面的采集器及串口沿用原流程。
+ui_stage_next() {
+  [[ -n "${UI_STAGE:-}" ]] || return 0
+  if [[ -n "$UI_TASK_CURRENT" ]]; then
+    ui_stage_task "$UI_TASK_CURRENT" "${UI_TASK_STATUS:-pass}"
+  fi
+  if [[ -n "${1:-}" ]]; then
+    ui_stage_task "$1" running
+    # 可选基准和诊断必须取得结果才能显示通过，提前返回时保留跳过。
+    UI_TASK_STATUS="${2:-}"
+  fi
 }
 
 # metric_add <组> <键> <值> —— 给报告用的零散数值

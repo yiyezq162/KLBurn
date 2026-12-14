@@ -657,8 +657,8 @@ mut_gpu_cap() {
 # 变异测试就再也跑不完了。
 mut_review_hang() {
   replace_line "$RT/lib/ui.sh" \
-    "(( remaining <= 0 )) && { printf '\\n'; break; }" \
-    "    (( remaining < -999999 )) && { printf '\\n'; break; }   # 变异：永远不到点"
+    "(( remaining <= 0 )) && break" \
+    "    (( remaining < -999999 )) && break   # 变异：永远不到点"
 }
 
 # 大字标题占六行。八卡机的仪表盘、或者 80x25 的 BMC 控制台上，这六行会把面板
@@ -1721,7 +1721,7 @@ mut_selftest_fail_as_pass() {
 # 发起了自检却没人读结果。盘在后台老老实实跑了一遍短自检，结论没人看 ——
 # 加了工具却不看它说什么，等于没加。
 mut_selftest_never_read() {
-  delete_line "$RT/lib/verify.sh" '&& verify_disk_selftest'
+  delete_line "$RT/lib/verify.sh" '      verify_disk_selftest'
 }
 
 # 网卡自检排到拉链路之后。offline 自检会把链路踢下去，后面 DHCP 拿到的

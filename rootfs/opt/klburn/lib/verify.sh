@@ -1101,21 +1101,30 @@ verify_bmc_sensors() {
 verify_all() {
   section "PHASE 5/5  POST-TEST VERIFICATION"
   if scope_runs verify_disk; then
+    ui_stage_next smart_post
     collect_smart "post"
     verify_smart
+    ui_stage_next disk_temp
     verify_disk_temp
     # 自检是 PHASE 1 发起的，这里只读结果。排在 collect_smart post 之后没关系
     # （它自己跑自己的 smartctl -l selftest），但必须在 verify_all 里 ——
     # 少了这一句，盘在后台白跑一遍自检，没人去看结果。
-    [[ "$KLB_SCOPE" == disk && "${DISK_CONFIRMED:-0}" == 1 ]] && verify_disk_selftest
+    if [[ "$KLB_SCOPE" == disk && "${DISK_CONFIRMED:-0}" == 1 ]]; then
+      ui_stage_next disk_selftest skip
+      verify_disk_selftest
+    fi
   fi
   # 计数器测后快照。必须排在下面三条判定之前 —— 它们读的就是这份。
+  ui_stage_next counters
   collect_counters "post"
-  scope_runs verify_ecc      && verify_ecc
-  scope_runs verify_throttle && verify_throttle
+  if scope_runs verify_ecc; then ui_stage_next ecc; verify_ecc; fi
+  if scope_runs verify_throttle; then ui_stage_next throttle; verify_throttle; fi
   if scope_runs verify_common; then
+    ui_stage_next aer
     verify_aer
+    ui_stage_next dmesg
     verify_dmesg
+    ui_stage_next sel
     verify_sel
     capture "sensors-post.txt" sensors
     # 测后传感器快照必须排在 verify_bmc_sensors 之前 —— 那一条判的就是这份。
@@ -1123,7 +1132,8 @@ verify_all() {
     # ⚠️ **快照照采，只是判定分开管**（scope_runs sensors_state）：范围窄的那几轮
     #    raw/ 里一样留着完整的测后传感器读数，排查时对得上，只是不去染结论。
     [[ "${IPMI_OK:-0}" == "1" ]] && capture -t 60 "ipmi-sensors-post.txt" ipmitool sensor list
-    scope_runs sensors_state && verify_bmc_sensors
+    if scope_runs sensors_state; then ui_stage_next bmc_sensors; verify_bmc_sensors; fi
   fi
+  ui_stage_next
   return 0
 }

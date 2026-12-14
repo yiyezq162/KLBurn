@@ -166,7 +166,8 @@ validate_gpu_diag() {
 # 而那一档的整个卖点就是几分钟拿到一份配置清单。
 validate_all() {
   validate_init
-  scope_runs validate_cpu && validate_cpu_sdc
-  scope_runs validate_gpu && validate_gpu_diag
+  if scope_runs validate_cpu; then ui_stage_next val_cpu skip; validate_cpu_sdc; fi
+  if scope_runs validate_gpu; then ui_stage_next val_gpu skip; validate_gpu_diag; fi
+  ui_stage_next
   return 0
 }

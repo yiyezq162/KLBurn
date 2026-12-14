@@ -2207,12 +2207,16 @@ collect_sensors() {
 # ---------------------------------------------------------------- 汇总入口
 collect_all() {
   section "PHASE 1/5  HARDWARE INVENTORY"
+  ui_stage_next sys
   collect_system
+  ui_stage_next mem
   check_memory_capacity
   # check_pcie_link 以前在这儿。**它挪到压测之后去了**（factory-test.sh）——
   # 在这里判定等于拿一次空闲快照定生死，而那个读数是掷骰子的，
   # 详见上面 pcie_link_monitor_start 那一大段。这里只留采集。
+  ui_stage_next sensors
   collect_sensors
+  ui_stage_next smart
   collect_smart "pre"
   # 硬盘自己的出厂自检，在这儿**发起**，结果留到 verify_disk_selftest 去读。
   # 短自检约两分钟、非破坏性、盘在后台自己跑，不占我们的时间；
@@ -2223,6 +2227,7 @@ collect_all() {
   [[ "$KLB_SCOPE" == disk && "${DISK_CONFIRMED:-0}" == 1 ]] && disk_selftest_start
   # 网卡自己的自检要在**把口拉起来之前**跑：offline 自检会把链路踢下去，
   # 排在后面的话 DHCP 那一步会拿到一个刚被自己踢掉的链路。
+  ui_stage_next nic
   if scope_runs nic; then
     check_nic_selftest
     net_link_up_all
@@ -2234,6 +2239,7 @@ collect_all() {
     net_test
     start_live_upload
   fi
+  ui_stage_next ipmi
   collect_ipmi
   SERIAL="$(get_serial)"
   if [[ "${IPMI_OK:-0}" == 1 && "${KLB_SCOPE:-}" =~ ^(cpu|full)$ ]]; then
@@ -2250,18 +2256,23 @@ collect_all() {
   fi
   # collect_raid 和 check_psu 都要用 collect_ipmi 采到的 BMC 传感器数据交叉验证，
   # 必须放在它后面
+  ui_stage_next raid
   collect_raid
   if [[ "${KLB_SCOPE:-}" != info ]]; then
+    ui_stage_next psu
     check_psu
   fi
+  ui_stage_next gpu
   gpu_detect          # 定义在 lib/gpu.sh
   # 深度留档放在最后：它要用到前面所有阶段的结果（DISK_SMART / IPMI_OK / GPU_USABLE），
   # 而且只往 raw/ 里落数据、不产生判定，排在末尾对流程没有任何影响。
+  ui_stage_next deep
   collect_deep
   python3 -I "${BASH_SOURCE[0]%/*}/inventory.py" inventory "$RAW_DIR" > "$RAW_DIR/inventory.json.tmp" &&
     mv "$RAW_DIR/inventory.json.tmp" "$RAW_DIR/inventory.json"
   # 计数器基线。**必须在压测开始之前取**，测后减它才是"压测逼出来的"。
   # 三样都是内核自带的 sysfs 计数器，不依赖任何工具。
+  ui_stage_next baseline
   collect_counters "pre"
   capture "dmesg-pre.txt" dmesg -T
   # 定义在 lib/verify.sh，但故意在这里（PHASE 1 末尾）调用而不是放进 verify_all：

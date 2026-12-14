@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# KLBurn 2.1.0 H2+ Open-Right Cold-Cyan 2-Column ANSI-16 Cockpit & i18n 回归测试
+# KLBurn 2.1.1 H2+ Open-Right Cold-Cyan 2-Column ANSI-16 Cockpit & i18n 回归测试
 #
 #   ./tests/test-ui-h2plus.sh
 #
@@ -36,7 +36,7 @@ print(bad)
 ' "$expected" <<< "$text"
 }
 
-KLBURN_VERSION="2.1.0"
+KLBURN_VERSION="2.1.1"
 PRODUCT_NAME="KLBurn"
 BRAND_TAGLINE="Server Factory Burn-in Test"
 KLB_CLOCK="14:30:18"
@@ -45,6 +45,27 @@ ROWS=34
 BRAND_COMPACT=1
 C_RED=$'\033[1;31m'; C_GRN=$'\033[1;32m'; C_YEL=$'\033[1;33m'
 C_CYN=$'\033[1;36m'; C_GRY=$'\033[0;37m'; C_BLD=$'\033[1m'; C_RST=$'\033[0m'
+
+printf '{"phase":' > "$TMP/truncated.json"
+for broken in "$TMP/truncated.json" "$TMP"; do
+  dash_telemetry_panel 100 "$broken" > "$TMP/broken.out" 2> "$TMP/broken.err"
+  rc=$?
+  check "遥测文件 ${broken##*/} 截断或无法读取时返回 1，屏幕无残帧与 traceback" yes \
+    "$([[ "$rc" == 1 && ! -s "$TMP/broken.out" && ! -s "$TMP/broken.err" ]] && echo yes)"
+done
+(
+  KLBURN_LANG=zh; UI_ASCII=0; KLB_TUI_ASCII=0; COLS=100
+  KLBURN_TELEMETRY_FILE="$TMP/truncated.json"
+  cpu_pkg_busy_pct() { :; }
+  alive_count=1
+  kill() { (( alive_count-- > 0 )); }
+  sleep() { :; }
+  dash_burn() { printf 'fallback %s/%s\n' "$4" "$5"; }
+  progress_bar_concurrent 120 CPU 123
+) > "$TMP/fallback.out" 2> "$TMP/fallback.err"
+check "损坏遥测在压测中和最终帧均回退到基础仪表盘，不输出 traceback" yes \
+  "$([[ ! -s "$TMP/fallback.err" && "$(grep -c '^fallback ' "$TMP/fallback.out")" == 2 &&
+     "$(<"$TMP/fallback.out")" == *'fallback 120/120'* ]] && echo yes)"
 
 cat > "$TMP/telemetry_burn.json" <<'EOF'
 {
@@ -171,9 +192,9 @@ done
 
 zh_120="$(dash_telemetry_panel 120 "$TMP/telemetry_burn.json" "STANDARD" 612 900)"
 check "zh 120列顶栏含 KLBURN、SN、USB 已挂载与时钟" "yes" \
-  "$([[ "$zh_120" == *"KLBURN 2.1.0 · 全量"* && "$zh_120" == *"SN: KL2609A04182"* && "$zh_120" == *"● USB 已挂载"* && "$zh_120" == *"14:30:18"* ]] && echo yes || echo no)"
-check "zh 120列含 4 步阶段步进器与 68% 进度条" "yes" \
-  "$([[ "$zh_120" == *"01 硬件采集 ✓"* && "$zh_120" == *"02 满载烤机 10:12 / 15:00"* && "$zh_120" == *"68%"* && "$zh_120" == *"剩余 04:48"* ]] && echo yes || echo no)"
+  "$([[ "$zh_120" == *"KLBURN 2.1.1 · 全量"* && "$zh_120" == *"SN: KL2609A04182"* && "$zh_120" == *"● USB 已挂载"* && "$zh_120" == *"14:30:18"* ]] && echo yes || echo no)"
+check "zh 120列含 5 步阶段步进器与 68% 进度条" "yes" \
+  "$([[ "$zh_120" == *"01 硬件采集 ✓"* && "$zh_120" == *"02 基准验证 ✓ › [03 满载烤机] › 04 压后差分 › 05 生成报告"*"10:12 / 15:00"* && "$zh_120" == *"68%"* && "$zh_120" == *"剩余 04:48"* ]] && echo yes || echo no)"
 check "zh 120列 CPU 与 内存 双列并排在同一行" "1" \
   "$(printf '%s\n' "$zh_120" | grep -cE '^▎ CPU · 双路处理器.*▎ 内存 · 系统内存' || true)"
 check "zh 120列 供电与散热 与 总线 / 存储 / 校验 双列并排在同一行" "1" \
@@ -185,6 +206,7 @@ check "zh 120列 100% 纯中文（零英文旧标签混杂）" "0" \
 
 KLBURN_LANG=en; KLB_DISK_CJK=1; UI_ASCII=0; KLB_TUI_ASCII=0; panel_palette 0
 en_120="$(dash_telemetry_panel 120 "$TMP/telemetry_burn.json" "STANDARD" 612 900)"
+check "英文五步条区分基准和满载" yes "$([[ "$en_120" == *'01 COLLECT ✓ › 02 BENCH ✓ › [03 BURN-IN] › 04 VERIFY › 05 REPORT'* ]] && echo yes)"
 check "en Unicode (120列) 每行显示宽度恰好 120 列" "0" "$(check_disp_width 120 "$en_120")"
 check "en Unicode (120列) 含左竖轨 ▎、细横线 ─、重进度条 ━" "yes" \
   "$([[ "$en_120" == *"▎"* && "$en_120" == *"─"* && "$en_120" == *"━"* ]] && echo yes || echo no)"
@@ -296,7 +318,7 @@ PY
   ) > "$TMP/palette-$scenario"
   check "$scenario 不触发 fbterm 私有调色或 VT 切换" 0 "$(tr -d '\r\n' < "$TMP/palette-$scenario")"
 done
-check "普通终端正常帧零背景色" "0" "$(python3 -c '
+check "Unicode 正常帧背景限深蓝灰" "0" "$(python3 -c '
 import re, sys
 s = sys.stdin.read()
 bad = 0
@@ -308,7 +330,7 @@ for m in re.finditer(r"\x1b\[([0-9;]*)m", s):
         if code == 38:
             i += 3 if (i + 1 < len(parts) and parts[i + 1] == "5") else 5
             continue
-        if code == 48 or (40 <= code <= 47) or (100 <= code <= 107) or code == 7:
+        if code == 48 or (40 <= code <= 47 and code != 44) or (100 <= code <= 107) or code == 7:
             bad += 1
         i += 1
 print(bad)
@@ -479,7 +501,7 @@ check "八卡屏连同底部光标可放入 44 行" yes \
 check "8 卡全部列出：7 张 ● 就绪 + 1 张 故障: GSP 异常" "yes" \
   "$( [[ "$(printf '%s\n' "$f8_plain" | grep -c '● 就绪' || true)" == "7" && "$(printf '%s\n' "$f8_plain" | grep -c '故障: GSP 异常' || true)" == "1" ]] && echo yes || echo no )"
 check "单卡故障时阶段条与进度条保持冷静冷青（零 1;31m 红字污染）" "0" \
-  "$(printf '%s\n' "$f8_col" | grep -E '02 满载烤机|68%' | grep -c '1;31m' || true)"
+  "$(printf '%s\n' "$f8_col" | grep -E '03 满载烤机|68%' | grep -c '1;31m' || true)"
 check "单卡故障时仅故障卡那一行使用红左轨/红底标，其余 7 张健康卡行零红字" "0" \
   "$(printf '%s\n' "$f8_col" | grep '● 就绪' | grep -cE '1;31m|41;1;37m' || true)"
 check "单卡故障时 CPU / 内存 / 供电与散热 / 总线与存储全部冷静可见" "yes" \
@@ -793,15 +815,15 @@ check "43 行宽屏页脚固定在末行" 43 "$(wc -l <<< "$photo" | tr -d ' ')"
 check "190 列行宽" 0 "$(check_disp_width 190 "$photo")"
 check "顶栏与页脚具有蓝灰背景" 2 "$(grep -cF $'\033[44m' <<< "$photo_col")"
 check "宽屏去色后一致" "$photo" "$(panel_palette 0; dash_telemetry_panel 190 "$TMP/photo.json" STANDARD 600 1800)"
-check "时间轨仅显示末八条真实时间" yes \
-  "$([[ "$photo" == *10:00:02*10:00:09*现场监测* && "$photo" != *10:00:01* ]] && echo yes)"
+check "时间轨按可用高度展开九条真实事件" yes \
+  "$([[ "$photo" == *10:00:01*10:00:09*现场监测* ]] && echo yes)"
 check "无样本显示压测中与待复查" yes \
   "$([[ "$photo" == *'校验状态 压测中'*'AER 待复查'*'SEL 待复查'*'BERT 待复查'* && "$photo" != *总线正常* ]] && echo yes)"
 check "电源传感器后缀去除" yes "$([[ "$photo" == *'PSU0 270W'*'PSU1 260W'* && "$photo" != *Powe* ]] && echo yes)"
 check "进度条填满可用列，趋势线扩为 32 格" yes "$(python3 -c '
 import re,sys
 s=sys.stdin.read()
-print("yes" if re.search("[▬―]{160,}  33%",s) and len(re.findall("[▁-█]{32}",s)) == 2 else "no")
+print("yes" if re.search("[▬―]{150,}  33%",s) and len(re.findall("[▁-█]{32}",s)) == 2 else "no")
 ' <<< "$photo")"
 for w in 80 100 114 120 142 190; do
   card="$(dash_telemetry_panel "$w" "$TMP/photo.json" STANDARD 600 1800 | strip_ansi)"
@@ -814,6 +836,19 @@ check "英文串口使用 ACTIVE、PENDING、IDLE" yes \
 jq '.gpu[0].power_w=220 | .events[8].time=null' "$TMP/photo.json" > "$TMP/busy.json"
 busy="$(dash_telemetry_panel 142 "$TMP/busy.json" STANDARD 600 1800 | strip_ansi)"
 check "高功耗降速不提示节能，缺失时间不伪造" yes "$([[ "$busy" != *节能* && "$busy" == *'--:--:--'* ]] && echo yes)"
+for size in 71:24 80:25 100:36 190:43; do
+  w="${size%:*}"
+  height="${size#*:}"
+  ROWS="$height" dash_telemetry_panel "$w" "$TMP/photo.json" STANDARD 600 1800 > "$TMP/viewport"
+  check "$size 遥测整帧无尾换行，末行固定" yes "$(python3 - "$TMP/viewport" "$height" <<'PY'
+import sys
+frame = open(sys.argv[1]).read()
+assert frame.count("\n") == int(sys.argv[2]) - 1 and not frame.endswith("\n")
+assert "现场监测" in frame.splitlines()[-1] and "[03 满载烤机]" in frame
+print("yes")
+PY
+)"
+done
 echo "=== 12. 掉卡、显存 ECC、PCIe 上限与内存终态 ==="
 jq '.gpu = [.gpu[0], (.gpu[0] + {bdf:"0000:42:00.0",driver:"lost"}),
            (.gpu[0] + {bdf:"0000:43:00.0",driver:"failed",gsp:"failed"})]

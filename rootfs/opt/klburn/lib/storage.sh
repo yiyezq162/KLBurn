@@ -488,7 +488,7 @@ _disk_frame() {
     hidden=$((total - limit))
     viewer=_disk_view
   fi
-  [[ ! -t 1 ]] || { screen_home; screen_end; }
+  if (( UI_PINNED )) || [[ -t 1 ]]; then screen_home; screen_end; fi
   printf '%s\n' "$disk_head"
   if (( limit )); then printf '%s\n' "${disk_rows[@]:0:limit}"; fi
   if (( hidden )); then
@@ -497,6 +497,10 @@ _disk_frame() {
     else
       printf '  ... %d more disks. Press [v] to view all pages.\n' "$hidden"
     fi
+  fi
+  if (( UI_PINNED )); then
+    local used=$((${#head_breaks} + ${#foot_breaks} + 2 + (total < limit ? total : limit) + (hidden > 0)))
+    while (( used < ${ROWS:-25} - 1 )); do printf '%s\n' "${PC[eol]}"; used=$((used+1)); done
   fi
   printf '%s\n' "$disk_foot"
 }
@@ -507,11 +511,16 @@ _disk_view() {
   for ((pos=0; pos<total; pos+=page_size)); do
     remaining=$((deadline - $(date +%s)))
     (( remaining > 0 )) || return 1
-    if [[ -t 1 ]]; then screen_home; screen_end; else printf '\n'; fi
+    if (( UI_PINNED )) || [[ -t 1 ]]; then screen_home; screen_end; else printf '\n'; fi
     printf '%s%s%s  [%d/%d]\n' "$c_rail_bad" "$page_title" "$C_RST" \
       "$((pos / page_size + 1))" "$(((total + page_size - 1) / page_size))"
     printf '%s\n' "$table_head" "${disk_rows[@]:pos:page_size}"
-    if (( zh )); then
+    if (( UI_PINNED )); then
+      local used=$((2 + (total - pos < page_size ? total - pos : page_size)))
+      while (( used < ${ROWS:-25} - 1 )); do printf '%s\n' "${PC[eol]}"; used=$((used+1)); done
+      if (( zh )); then _ui_bottom "$w" "  回车或 [v] 翻页，末页返回确认  [q] 返回  [${remaining}s]"
+      else _ui_bottom "$w" "  ENTER/[v] next or finish  [q] return  [${remaining}s]"; fi
+    elif (( zh )); then
       printf '  回车或 [v] 翻页，末页返回确认  [q] 返回  [%ds] ' "$remaining"
     else
       printf '  ENTER/[v] next or finish  [q] return  [%ds] ' "$remaining"
@@ -523,8 +532,14 @@ _disk_view() {
       *) return 1 ;;
     esac
   done
-  printf '\n'
+  (( UI_PINNED )) || printf '\n'
   _disk_frame
+}
+
+_disk_trim_answer() {
+  local s="$1"
+  s="${s#"${s%%[! ]*}"}"
+  printf '%s' "${s%"${s##*[! ]}"}"
 }
 
 confirm_disk_write() {
@@ -543,13 +558,13 @@ confirm_disk_write() {
     return $?
   fi
 
-  local w rail='|' BRAND_COMPACT=1 zh=0 legacy=0
+  local w rail='|' BRAND_COMPACT=1 zh=0 legacy=0 UI_PINNED=0
   local c_rail_bad="$C_RED$C_BLD" c_bri="${PC[bright]:-$C_BLD}"
   local disk_head disk_foot table_head page_title viewer prompt final_prompt rec color
   local -a disk_rows=() table=()
   w="$(panel_width)"
   if (( COLS >= 60 && COLS < w )); then w="$COLS"; fi
-  ui_is_unicode && rail='▎'
+  if ui_is_unicode; then rail='▎'; UI_PINNED=1; fi
   ui_is_cjk && zh=1
   # 未指定语言的旧独立入口保留双语安全警告。
   if [[ -z "${KLBURN_LANG:-}" ]] && ui_is_unicode; then legacy=1; fi
@@ -626,8 +641,8 @@ confirm_disk_write() {
     return 1
   fi
 
-  # 去掉空格再比。只认 y / yes（不分大小写），打成 yea / ye / YES! 之类一律跳过。
-  local norm="${answer//[[:space:]]/}"
+  # 只忽略首尾 ASCII 空格。制表符和中间的空格都不授权。
+  local norm; norm="$(_disk_trim_answer "$answer")"
   if [[ "${norm,,}" != "y" && "${norm,,}" != "yes" ]]; then
     if [[ -z "$norm" ]]; then
       info "Skipped by operator (ENTER)."
@@ -684,14 +699,15 @@ confirm_disk_write() {
       printf '  ENTER alone, other input or %ds timeout: SKIP.\n' "$final_timeout"
     fi)"
   _disk_frame || return 1
+  if (( ! UI_PINNED )); then final_prompt="${C_RED}${C_BLD}${final_prompt}${C_RST}"; fi
   if ! read_line_countdown answer2 "$final_timeout" \
-       "${C_RED}${C_BLD}${final_prompt}${C_RST}" "$viewer"; then
+       "$final_prompt" "$viewer"; then
     warn "Final confirmation timed out - skipping disk stress test."
     DISK_SKIP_REASON="最终确认面板等待 ${final_timeout}s 无响应，自动跳过（硬盘信息已采集）"
     return 1
   fi
 
-  local norm2="${answer2//[[:space:]]/}"
+  local norm2; norm2="$(_disk_trim_answer "$answer2")"
   if [[ "${norm2,,}" == "y" || "${norm2,,}" == "yes" ]]; then
     ok "Disk stress test confirmed by operator."
     return 0

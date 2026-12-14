@@ -83,13 +83,21 @@ _log_raw "[$(ts)] INFO  Kernel: $(uname -r)"
 [[ "$MEM_BURN_SECONDS" =~ ^[0-9]+$ ]] && (( MEM_BURN_SECONDS > 0 )) || MEM_BURN_SECONDS=150
 
 # ---------------------------------------------------------------- 报告落盘位置
+ui_stage_begin 1 "内存采集|Memory inventory" \
+  "storage:定位报告存储|Locate report storage" "inv:内存清单与容量|Memory inventory" "serial:序列号与 SPD|Serial numbers and SPD"
+ui_stage_next storage
 section "STEP 1  LOCATE REPORT STORAGE"
 if ! mount_data_partition; then
-  printf '\n'
-  printf '%s' "$C_YEL$C_BLD"
-  if ui_is_cjk; then
-    printf '  未找到 U 盘数据分区。报告暂存于 /tmp/klburn-out，断电前请复制。\n  请检查 U 盘第二分区是否为 exFAT，卷标是否为 KLBURN。\n'
+  if ui_is_unicode; then
+    if ui_is_cjk; then
+      ui_stage_log " 告警" "未找到 U 盘数据分区。报告暂存于 /tmp/klburn-out，断电前请复制。"
+      ui_stage_log " 信息" "请检查 U 盘第二分区是否为 exFAT，卷标是否为 KLBURN。"
+    else
+      ui_stage_log " WARN" "No USB data partition. Copy /tmp/klburn-out before power-off."
+    fi
+    ui_stage_task storage warn
   else
+    printf '\n%s' "$C_YEL$C_BLD"
     cat <<'EOF'
   ##############################################################
   #  WARNING: NO USB DATA PARTITION FOUND                      #
@@ -104,10 +112,11 @@ if ! mount_data_partition; then
   #  off the machine before powering down.                     #
   ##############################################################
 EOF
+    printf '%s\n' "$C_RST"
   fi
-  printf '%s\n' "$C_RST"
   sleep 6
 fi
+ui_stage_next
 
 # ---------------------------------------------------------------- 联网校时
 # 必须排在算目录名之前：目录名里带日期，等目录建好了才发现 RTC 不准就晚了。
@@ -165,7 +174,7 @@ fi
 if (( CLOCK_SUSPECT )); then warn "RTC predates this media. Test time is unknown."; fi
 
 # ---------------------------------------------------------------- 采集
-ui_stage_begin 1 "内存清单与配置核对"
+ui_stage_next inv
 section "PHASE 1/3  MEMORY INVENTORY"
 mem_collect
 
@@ -174,6 +183,8 @@ mem_collect
 MEM_ABORT=0
 if ! mem_require_dimms; then
   MEM_ABORT=1
+  ui_stage_task inv fail
+  ui_stage_task serial skip
   ui_stage_end
   printf '\n'
   printf '%s' "$C_RED$C_BLD"
@@ -207,6 +218,7 @@ if (( MEM_ABORT == 0 )); then
   # 序列号核对 —— 查假条子。**重复的序列号判 FAIL**，理由见 memcheck.sh
   # 里那一大段：序列号写在条子自己的芯片里、厂商唯一分配，
   # 两条正品撞不到一起。这条不用等压测就能判死。
+  ui_stage_next serial
   check_dimm_serial
   # SPD 整片比对 —— 比序列号重复还硬的一条：两条内存芯片里的出厂记录
   # 逐字节完全相同 = 整片被克隆过。读不到 SPD 的平台上判 SKIP，不影响结论。
@@ -216,6 +228,7 @@ if (( MEM_ABORT == 0 )); then
   collect_counters "pre"
   capture -t 30 "dmesg-pre.txt" dmesg -T
   mem_verify_dmesg_boot
+  ui_stage_next
 fi
 
 # ---------------------------------------------------------------- 压测
@@ -223,7 +236,8 @@ TEST_START_TS="$(date '+%Y-%m-%d %H:%M:%S')"
 TEST_START_EPOCH="$(date +%s)"
 
 if (( MEM_ABORT == 0 )); then
-  ui_stage_begin 2 "内存压测"
+  ui_stage_begin 2 "内存压测|Memory burn-in" "burn:内存读写压测|Memory burn-in"
+  ui_stage_next burn
   section "PHASE 2/3  MEMORY BURN-IN  ($(fmt_dur "$MEM_BURN_SECONDS"))"
   run_state phase burn
   stress_init
@@ -232,7 +246,7 @@ if (( MEM_ABORT == 0 )); then
   # 整机盘用的是同一个函数，判定口径一模一样。
   ( stress_mem "$MEM_BURN_SECONDS" ) &
   BURN_PID=$!
-  if ui_is_cjk; then
+  if ui_is_unicode; then
     while IFS= read -r progress; do
       info "$progress"
     done < <(mem_progress "$BURN_PID" "$MEM_BURN_SECONDS")
@@ -240,6 +254,12 @@ if (( MEM_ABORT == 0 )); then
     mem_progress "$BURN_PID" "$MEM_BURN_SECONDS"
   fi
   wait "$BURN_PID" 2>/dev/null || true
+  if [[ -n "$UI_STAGE" ]]; then
+    # 压测在子 shell 中写结果，父进程在 wait 后读取实际终态。
+    burn_status="$(jq -sr '[.[] | select(.id == "stress_mem")][-1].status // "WARN"' "$RUN_DIR/results.jsonl" 2>/dev/null)"
+    burn_status="${burn_status:-WARN}"
+    ui_stage_task burn "${burn_status,,}"
+  fi
   BURN_PID=""
 fi
 
@@ -248,7 +268,8 @@ TEST_ELAPSED=$(( $(date +%s) - TEST_START_EPOCH ))
 
 # ---------------------------------------------------------------- 复查
 if (( MEM_ABORT == 0 )); then
-  ui_stage_begin 3 "内存复查"
+  ui_stage_begin 3 "压后复查|Memory verification" "verify:ECC 与内核日志|ECC and kernel log"
+  ui_stage_next verify
   run_state phase verify
   section "PHASE 3/3  POST-TEST CHECK"
   collect_counters "post"
@@ -258,10 +279,13 @@ if (( MEM_ABORT == 0 )); then
   verify_ecc
   # 只看内存那一族的内核错误，不扫 PCIe/硬盘/显卡（这台机器上可能没有）。
   mem_verify_dmesg
+  ui_stage_next
 fi
 
 # ---------------------------------------------------------------- 元数据
-ui_stage_begin 4 "生成报告"
+if (( MEM_ABORT )); then UI_SKIPPED_STEPS+=(2 3); fi
+ui_stage_begin 4 "生成报告|Report generation" "report:生成并保存内存报告|Save memory report"
+ui_stage_next report
 run_state phase report
 cat > "$RUN_DIR/meta.json.tmp" <<EOF
 {
@@ -288,7 +312,7 @@ cat > "$RUN_DIR/meta.json.tmp" <<EOF
   "clock_source":   "${CLOCK_SOURCE:-rtc}"
 }
 EOF
-mv "$RUN_DIR/meta.json.tmp" "$RUN_DIR/meta.json"
+mv "$RUN_DIR/meta.json.tmp" "$RUN_DIR/meta.json" || UI_TASK_STATUS=fail
 run_state meta "${OPEN_SOURCE_URL:-https://github.com/yiyezq162/KLBurn}" \
   "${INTERNAL_ATTRIBUTION_TPL:-}" "${INTERNAL_ATTRIBUTION:-}" "${INTERNAL_ATTRIBUTION_EN:-}"
 
@@ -298,6 +322,7 @@ if python3 "$KLB_ROOT/report/generate_mem_report.py" \
      --run-dir "$RUN_DIR" --out "$REPORT_HTML" >>"$MAIN_LOG" 2>&1; then
   dbg "Report written"
 else
+  UI_TASK_STATUS=fail
   fail "Report generator failed - raw data is still in the run folder"
 fi
 
@@ -323,7 +348,8 @@ fi
 
 run_stop_workers telemetry
 run_state finish
-sync
+sync || UI_TASK_STATUS=fail
+ui_stage_next
 
 # 平台私有构建：报告落到 U 盘之后，把本轮目录传回平台一份（见 lib/network.sh）。
 platform_upload_run "$RUN_DIR" || true
@@ -358,10 +384,10 @@ unmount_data_partition
 while :; do
   screen_home
   screen_end
-  printf '%s\n' "$completion_frame"
+  _ui_body "$completion_frame" "$((ROWS - 3))"
   completion_footer mem
   read -r -s -n 1 key
-  printf '\n'
+  ui_is_unicode || printf '\n'
   case "$key" in
     t|T) exec "$0" ;;
     r|R) systemctl reboot; exit 0 ;;

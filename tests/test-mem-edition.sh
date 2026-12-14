@@ -789,6 +789,25 @@ done
 
 check "内存版按采集、压测、复查、报告顺序刷新阶段屏" "1234" \
   "$(awk '$1=="ui_stage_begin"{printf "%s",$2}' "$MT")"
+check "内存专用盘四步条与内存专项区分，存储、清单和序列号分列" yes "$(
+  source "$LIB/ui.sh"
+  KLBURN_EDITION=mem; KLB_SCOPE=full; KLBURN_LANG=zh; KLB_DISK_CJK=1; UI_ASCII=0; KLB_TUI_ASCII=0
+  COLS=100; ROWS=24; panel_palette 0
+  frame="$(ui_stage_begin 2 内存压测 burn:读写校验)"
+  [[ "$frame" == *'01 内存采集 ✓ › [02 内存压测] › 03 压后复查 › 04 生成报告'*'内存专项测试'*读写校验* &&
+     "$frame" != *基准验证* && "$frame" != *全量老化测试* ]] &&
+    grep -q 'storage:.*inv:.*serial:' "$MT" && echo yes
+)"
+(
+  source "$LIB/ui.sh"
+  KLBURN_EDITION=mem; KLBURN_LANG=zh; UI_ASCII=0; KLB_TUI_ASCII=0
+  COLS=100; ROWS=24; panel_palette 0
+  MEM_ABORT=1
+  # shellcheck source=/dev/null
+  source <(sed -n '/^if (( MEM_ABORT )); then/,/^ui_stage_next report$/p' "$MT") >/dev/null
+  [[ "$(ui_stage_render)" == *'01 内存采集 ✓ › 02 内存压测 – › 03 压后复查 – › [04 生成报告]'* ]]
+)
+check "内存明细缺失作废时报告屏不勾选压测与复查" 0 "$?"
 check "收尾前退出阶段屏" yes \
   "$(awk '/^ui_stage_end$/{n=NR} /^completion_frame=/{print (n && n<NR ? "yes" : "no")}' "$MT")"
 check "内存专用版中文进度保留时间、容量和 ECC 计数" yes \

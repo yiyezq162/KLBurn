@@ -114,6 +114,7 @@ fi
 # （见 core.sh 的 get_machine_tag），而目录一旦建好就没法回头改了。
 # 时长菜单排在它后面 —— 先决定"测什么"，再决定"测多久"。
 select_scope
+ui_is_unicode && screen_home
 CLOCK_SOURCE=rtc
 CLOCK_SYNCED=0
 if [[ "$KLB_SCOPE" != info ]]; then
@@ -234,12 +235,20 @@ else
 fi
 
 # ---------------------------------------------------------------- 采集
-ui_stage_begin 1 "硬件采集与配置核对"
+ui_collect_stage
 collect_all
+if [[ "$KLB_SCOPE" == info ]]; then
+  ui_stage_next
+  ui_stage_begin 2 "配置核对|Configuration review" "config:配置一致性|Configuration consistency"
+  ui_stage_next config
+else
+  ui_stage_next conformance
+fi
 # 配置一致性核对：读的全是 collect_all 已经落盘的文件，自己不跑耗时命令，
 # 所以紧跟在它后面。放在配置核对面板**之前** —— 现场那一屏就能看到
 # "内存混插了""序列号对不上"，不用等三十分钟压测跑完。
 conformance_all
+ui_stage_next
 ui_stage_end
 
 # ---------------------------------------------------------------- 范围里的部件不在这台机器上
@@ -373,6 +382,7 @@ fi
 # 这台机器装了什么，报告的「一、硬件清单」里一个字都不少。
 if (( SCOPE_ABORT == 0 )); then
   config_review 60
+  ui_is_unicode && screen_home
 fi
 
 # ---------------------------------------------------------------- 时间分配
@@ -453,7 +463,7 @@ if scope_has_stress && (( SCOPE_ABORT == 0 )); then
   # PCIe 链路全程复读从这儿开始起 —— 它要盖住**所有会给设备加载的阶段**
   # （基准、专项验证、压测），空闲降速的卡才有机会被读到回满的那一刻。
   # 详见 lib/collect.sh 里 pcie_link_monitor_start 上面那段。
-  ui_stage_begin 1 "性能基准与部件验证"
+  ui_bench_stage "$DISK_CONFIRMED"
   run_state phase baseline
   pcie_link_monitor_start
 
@@ -484,6 +494,8 @@ if scope_has_stress && (( SCOPE_ABORT == 0 )); then
   if [[ -n "$burn_label" ]]; then
     section "PHASE 3/5  BURN-IN: ${burn_label}${burn_conc:+ CONCURRENTLY}  ($(fmt_dur "$DURATION_SECONDS"))"
 
+    # 子进程继承固定画布标记，只追加英文日志，避免收尾时把仪表盘底栏顶走。
+    ui_is_unicode && UI_PINNED=1
     BURN_PIDS=()
     scope_runs stress_cpu && { ( stress_cpu "$CPU_SECS" ) & BURN_PIDS+=("$!"); }
     scope_runs stress_mem && { ( stress_mem "$MEM_SECS" ) & BURN_PIDS+=("$!"); }
@@ -499,6 +511,7 @@ if scope_has_stress && (( SCOPE_ABORT == 0 )); then
     # 阶段名由 dash_burn 自己加，右上角放的是档位。
     progress_bar_concurrent "$DURATION_SECONDS" "$burn_label" "${BURN_PIDS[@]}"
     wait "${BURN_PIDS[@]}" 2>/dev/null || true
+    unset UI_PINNED
   fi
 
   # ---- 硬盘（单独跑，不和上面并发）----
@@ -508,6 +521,12 @@ if scope_has_stress && (( SCOPE_ABORT == 0 )); then
     else
       stress_disk_skipped "${DISK_SKIP_REASON:-未确认}"
     fi
+  fi
+
+  # 显卡专项没有启动负载时，缺工具和有卡但不可用都跳过第三步。
+  # 全量测试还有 CPU 和内存负载，不受影响。
+  if [[ "$KLB_SCOPE" == gpu ]] && (( gpu_will_run == 0 )); then
+    UI_SKIPPED_STEPS+=(3)
   fi
 
   # ---- GPU 缺工具的情况 ----
@@ -550,7 +569,6 @@ TEST_ELAPSED=$(( $(date +%s) - TEST_START_EPOCH ))
 #    里各刷了一条「RTX 4090 速率 2.5GT/s」，而同一天同一台机器的全量档是 PASS。
 if (( SCOPE_ABORT == 0 )); then
   pcie_link_monitor_stop
-  scope_runs pcie_link && check_pcie_link
 fi
 
 # ---------------------------------------------------------------- 复查
@@ -558,9 +576,12 @@ fi
 # 范围里的部件压根不在这台机器上（SCOPE_ABORT）时同理 —— 什么都没压过，
 # 也就没有"压测把什么逼出来了"可查。
 if scope_has_stress && (( SCOPE_ABORT == 0 )); then
-  ui_stage_begin 3 "压测后复查"
+  ui_verify_stage
   run_state phase verify
   verify_all
+  if scope_runs pcie_link; then ui_stage_next pcie; fi
+  scope_runs pcie_link && check_pcie_link
+  ui_stage_next
 fi
 
 # ---------------------------------------------------------------- 元数据
@@ -572,7 +593,13 @@ if (( DISK_CONFIRMED == 1 )); then
   DISK_TESTED_LIST="$(printf '%s ' "${DISK_CAND[@]:-}" | sed 's/ $//')"
 fi
 
-ui_stage_begin 4 "生成报告"
+report_step=5
+if (( SCOPE_ABORT )); then UI_SKIPPED_STEPS+=(2 3 4); fi
+[[ "$KLB_SCOPE" != info ]] || report_step=3
+ui_stage_begin "$report_step" "生成报告|Report generation" \
+  "meta:测试信息|Test metadata" "html:网页报告|HTML report" "internal:诊断记录|Diagnostic records" \
+  "pdf:生成 PDF|PDF export" "sync:校验与保存|Verify and save"
+ui_stage_next meta
 run_state phase report
 cat > "$RUN_DIR/meta.json.tmp" <<EOF
 {
@@ -628,11 +655,12 @@ cat > "$RUN_DIR/meta.json.tmp" <<EOF
   "clock_source":   "${CLOCK_SOURCE:-rtc}"
 }
 EOF
-mv "$RUN_DIR/meta.json.tmp" "$RUN_DIR/meta.json"
+mv "$RUN_DIR/meta.json.tmp" "$RUN_DIR/meta.json" || ui_stage_task meta fail
 run_state meta "${OPEN_SOURCE_URL:-https://github.com/yiyezq162/KLBurn}" \
   "${INTERNAL_ATTRIBUTION_TPL:-}" "${INTERNAL_ATTRIBUTION:-}" "${INTERNAL_ATTRIBUTION_EN:-}"
 
 # ---------------------------------------------------------------- 出报告
+ui_stage_next html
 section "GENERATING REPORT"
 # 报告 HTML 和原始数据现在都在同一个 MACHINE_TAG 文件夹里（out/ 根目录不再
 # 直接堆散的 .html 文件），所以不需要再额外拷一份到子目录——它本来就在里面。
@@ -640,6 +668,7 @@ if python3 "$KLB_ROOT/report/generate_report.py" \
      --run-dir "$RUN_DIR" --out "$REPORT_HTML" >>"$MAIN_LOG" 2>&1; then
   dbg "Report written"
 else
+  ui_stage_task html fail
   fail "Report generator failed - raw logs are still in $RUN_DIR/raw/"
 fi
 
@@ -650,11 +679,13 @@ fi
 # 放 raw/ 里是防手滑：客户要的是那个和目录同名的 .html，raw/ 整个目录不外发。
 #
 # 它失败了绝不能影响上面已经生成好的客户报告，所以单独一条、只警告不中断。
+ui_stage_next internal
 INTERNAL_HTML="$RAW_DIR/INTERNAL_${MACHINE_TAG}.html"
 if python3 "$KLB_ROOT/report/generate_internal.py" \
      --run-dir "$RUN_DIR" --out "$INTERNAL_HTML" >>"$MAIN_LOG" 2>&1; then
   dbg "Internal engineering report: $INTERNAL_HTML"
 else
+  ui_stage_task internal warn
   dbg "Internal engineering report failed (customer report is unaffected)."
 fi
 
@@ -662,7 +693,7 @@ fi
 # 客户拿 PDF 转发/归档比 HTML 方便。两份各出一份，和各自的 .html 同目录。
 #
 # **纯附加，失败绝不能影响已经生成好的 HTML**：HTML 才是判定结论的载体，
-# PDF 只是同一份内容换个封装。所以每一条都单独 warn、不中断、不改 OVERALL。
+# 客户 PDF 失败时提示，内部 PDF 失败只进调试日志。两者均不中断、不改 OVERALL。
 render_pdf() {
   local src="$1" dst="$2" what="$3"
   [[ -f "$src" ]] || return 1
@@ -676,12 +707,21 @@ render_pdf() {
     dbg "$what PDF: $dst"
     return 0
   fi
-  warn "$what PDF conversion failed - the HTML report is unaffected."
+  if [[ "$what" == Internal ]]; then
+    dbg "Internal PDF conversion failed - the HTML report is unaffected."
+  else
+    warn "$what PDF conversion failed - the HTML report is unaffected."
+  fi
   rm -f "$dst" 2>/dev/null || true
   return 1
 }
-render_pdf "$REPORT_HTML"   "${REPORT_HTML%.html}.pdf"   "Report"   || true
-render_pdf "$INTERNAL_HTML" "${INTERNAL_HTML%.html}.pdf" "Internal" >/dev/null 2>&1 || true
+ui_stage_next pdf
+if have weasyprint; then
+  render_pdf "$REPORT_HTML"   "${REPORT_HTML%.html}.pdf"   "Report"   || UI_TASK_STATUS=warn
+  render_pdf "$INTERNAL_HTML" "${INTERNAL_HTML%.html}.pdf" "Internal" || true
+else
+  ui_stage_task pdf skip
+fi
 
 # ---------------------------------------------------------------- 校验清单
 #
@@ -719,11 +759,13 @@ write_checksums() {
   } > "$sums" 2>/dev/null || return 1
   ok "Checksums: $sums ($(( $(count_lines "$sums") - 3 )) files)"
 }
+ui_stage_next sync
 run_stop_workers telemetry
 run_state finish
-write_checksums || warn "Checksum manifest failed (reports are unaffected)."
+write_checksums || { warn "Checksum manifest failed (reports are unaffected)."; UI_TASK_STATUS=warn; }
 
-sync
+sync || ui_stage_task sync fail
+ui_stage_next
 
 # 平台私有构建：报告和清单都落到 U 盘之后，把本轮目录传回平台一份。
 # 公开版的盘里没有上传配置，这一行什么都不做（见 lib/network.sh）。
@@ -797,16 +839,16 @@ unmount_data_partition
 while :; do
   screen_home
   screen_end
-  printf '%s\n' "$completion_frame"
+  _ui_body "$completion_frame" "$((ROWS - 3))"
   completion_footer full
   read -r -s -n 1 key
-  printf '\n'
+  ui_is_unicode || printf '\n'
   case "$key" in
     r|R) systemctl reboot; exit 0 ;;
     p|P) systemctl poweroff; exit 0 ;;
     s|S) maintenance_shell ;;
     t|T) exec "$0" ;;
-    c|C) bmc_clear_sel || true ;;
+    c|C) ui_is_unicode && screen_home; bmc_clear_sel || true ;;
     *)   : ;;
   esac
 done

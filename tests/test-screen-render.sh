@@ -685,10 +685,10 @@ for entry in factory-test memtest; do
     if [[ "$language" == zh ]]; then pass_text="通过 12"; warn_text="告警 12"; fi
     check "$entry $language 收尾保留结论、报告与按键，隐藏内部 ID" yes \
       "$([[ "$end_screen" == $'\033[H\033[J'* && "$end_screen" == *"$pass_text"* && "$end_screen" == *"$warn_text"* && "$end_screen" == *'example.invalid/s/'* && "$end_screen" == *'[t]'* && "$end_screen" != *collect_* ]] && echo yes || echo no)"
-    check "$entry $language 80x24 收尾屏最多占 22 行" yes "$(python3 -c '
+    check "$entry $language 80x24 收尾屏末两行固定为按键和选择提示" yes "$(python3 -c '
 import re, sys, unicodedata
 lines = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", sys.stdin.read()).splitlines()
-print("yes" if len(lines) <= 22 and all(sum(1 + (unicodedata.east_asian_width(c) in ("W","F")) for c in line) <= 80 for line in lines) else "no")
+print("yes" if len(lines) == 24 and "[t]" in lines[-2] and lines[-1].endswith("> ") and all(sum(1 + (unicodedata.east_asian_width(c) in ("W","F")) for c in line) <= 80 for line in lines) else "no")
 ' <<< "$end_screen")"
   done
 done
@@ -988,11 +988,11 @@ echo "=== 中文阶段、双语日志与硬盘双确认 ==="
 )
 check "英文串口、日志、配置存档全为 ASCII，第二关拒绝不授权" 0 "$?"
 check "中文阶段屏翻译采集状态" yes "$(grep -q '采集系统、主板' "$TMP/stage-start" && echo yes)"
-check "阶段屏 36 行，滚动保留最新十二条，不输出结果详情" yes "$(python3 - "$TMP/stage" <<'PY'
+check "阶段屏 36 行，按剩余高度保留日志，不输出结果详情" yes "$(python3 - "$TMP/stage" <<'PY'
 import sys
 s = open(sys.argv[1]).read()
-assert s.startswith('\033[H') and s.endswith('\033[J') and s.count('\n') == 36
-assert '01 硬件采集' in s and '04 生成报告' in s and s.count('采集样本') == 11
+assert s.startswith('\033[H') and s.endswith('\033[J') and s.count('\n') == 35
+assert '01 硬件采集' in s and '05 生成报告' in s and s.count('采集样本') == 12
 assert '跳过  中文检查' in s and 'check_demo' not in s and '报告详情' not in s
 print("yes")
 PY
@@ -1002,6 +1002,249 @@ check "配置存档强制英文" yes "$([[ "$(<"$TMP/localize/raw/config-review.
 check "日志保留 ID 和自动化锚点" yes "$([[ "$(<"$TMP/localize.log")" == *'check_demo: SKIPPED'*'Configuration review:'* ]] && echo yes)"
 check "两关中文警告、清单、排除项与授权提示" yes \
   "$([[ "$(<"$TMP/disk")" == *写入测速*序列号*已有数据*启动盘*最终警告*授权覆盖数据* && "$(<"$TMP/disk")" != *'Type y'* ]] && echo yes)"
+echo "=== 2.1.1 固定画布与任务清单 ==="
+stage_fixture() {
+  source "$LIB/core.sh"
+  source "$LIB/ui.sh"
+  KLBURN_LANG=zh; KLBURN_EDITION=full; UI_ASCII=0; KLB_TUI_ASCII=0
+  COLS=120; ROWS=24; panel_palette 0
+  RUN_DIR="$TMP/$1"; RAW_DIR="$RUN_DIR/raw"; MAIN_LOG="$RUN_DIR/test.log"
+  mkdir -p "$RAW_DIR"
+}
+for cards in 0 2; do
+  (
+    stage_fixture "gpu-$cards"
+    source "$LIB/bench.sh"
+    source "$LIB/validate.sh"
+    KLB_SCOPE=gpu; GPU_USABLE="$cards"
+    bench_tool() { return 1; }
+    ui_bench_stage 0
+    bench_all 0
+    validate_all
+    [[ "${UI_TASK_STATE[bench_gpu]}" == skip && "${UI_TASK_STATE[val_gpu]}" == skip &&
+       "$(ui_stage_begin 4 复查)" == *'02 基准验证 –'* ]] || exit 1
+    if (( ! cards )); then [[ ! -s "$RUN_DIR/results.jsonl" ]]; fi
+  ) >/dev/null
+  check "GPU_USABLE=$cards 且无工具时基准和诊断都跳过，不伪造通过" 0 "$?"
+done
+(
+  stage_fixture gpu-result
+  source "$LIB/bench.sh"
+  source "$LIB/validate.sh"
+  KLB_SCOPE=gpu; GPU_USABLE=1
+  bench_gpu_bandwidth() { result_add bw 带宽 PASS measured; }
+  validate_gpu_diag() { result_add diag 诊断 FAIL failed; }
+  ui_bench_stage 0
+  bench_all 0
+  validate_all
+  [[ "${UI_TASK_STATE[bench_gpu]}" == pass && "${UI_TASK_STATE[val_gpu]}" == fail &&
+     "$(ui_stage_begin 4 复查)" == *'02 基准验证 ✓'* ]]
+) >/dev/null
+check "显卡带宽通过且互联跳过时保留通过，诊断失败独立显示" 0 "$?"
+for scenario in gpu-unusable gpu-no-tool full-unusable; do
+  (
+    stage_fixture "$scenario"
+    KLB_SCOPE="${scenario%%-*}"; KLB_TOOLS="$RUN_DIR/tools"
+    GPU_PRESENT=1; GPU_USABLE=0
+    if [[ "$scenario" == gpu-no-tool ]]; then GPU_USABLE=1; fi
+    gpu_stress() { result_add stress_gpu 显卡压测 SKIP missing; }
+    turbostat_stop() { :; }
+    # 运行入口的负载选择和压测收尾，跳过真实压测。
+    # shellcheck source=/dev/null
+    source <(sed -n '/^gpu_will_run=0$/,/^fi$/p; /^  # ---- 硬盘（单独跑/,/^  turbostat_stop$/p' "$FT") >/dev/null
+    [[ "$gpu_will_run" == 0 ]] || exit 1
+    jq -e 'select(.id == "stress_gpu" and .status == "SKIP")' "$RUN_DIR/results.jsonl" >/dev/null || exit 1
+    marker=–
+    if [[ "$KLB_SCOPE" == full ]]; then marker=✓; fi
+    [[ "$(ui_verify_stage)" == *"03 满载烤机 $marker › [04 压后差分]"* &&
+       "$(ui_stage_begin 5 生成报告)" == *"03 满载烤机 $marker › 04 压后差分 ✓"* ]]
+  )
+  check "$scenario 无显卡负载时仅显卡专项跳过第三步，复查和报告一致" 0 "$?"
+done
+for aborted_scope in disk gpu; do
+  (
+    KLB_SCOPE="$aborted_scope"
+    stage_fixture "abort-$KLB_SCOPE"
+    SCOPE_ABORT=1
+    # shellcheck source=/dev/null
+    source <(sed -n '/^report_step=5$/,/^ui_stage_next meta$/p' "$FT") >/dev/null
+    [[ "$(ui_stage_render)" == *'01 硬件采集 ✓ › 02 基准验证 – › 03 满载烤机 – › 04 压后差分 – › [05 生成报告]'* ]]
+  )
+  check "$aborted_scope 专项作废后报告屏只勾选实际执行的采集" 0 "$?"
+done
+(
+  stage_fixture disk-verify
+  source "$LIB/verify.sh"
+  KLB_SCOPE=disk; DISK_CONFIRMED=1; IPMI_OK=0
+  collect_smart() { :; }; verify_smart() { :; }; collect_counters() { :; }
+  verify_aer() { :; }; verify_dmesg() { :; }; verify_sel() { :; }; capture() { :; }
+  verify_disk_temp() { result_add temp 温度 PASS normal; }
+  verify_disk_selftest() { result_add selftest 自检 FAIL failed; }
+  ui_verify_stage
+  verify_all
+  [[ "${UI_TASK_STATE[disk_temp]}" == pass && "${UI_TASK_STATE[disk_selftest]}" == fail &&
+     "$(ui_stage_render)" == *'✓  硬盘温度'*'✗  硬盘自检复查'* ]] || exit 1
+  DISK_CONFIRMED=0
+  ui_verify_stage
+  [[ -z "${UI_TASK_LABEL[disk_selftest]:-}" ]]
+) >/dev/null
+check "已确认写盘的自检失败不污染温度，未授权不登记自检" 0 "$?"
+(
+  stage_fixture conformance
+  KLB_SCOPE=full
+  collect_all() {
+    local id
+    for id in "${UI_TASK_IDS[@]}"; do
+      [[ "$id" == conformance ]] || ui_stage_next "$id"
+    done
+  }
+  conformance_all() {
+    [[ "$UI_TASK_CURRENT" == conformance &&
+       "$(ui_stage_render)" == *'91% 已完成 11/12 项 · 当前：配置一致性核对'* ]] || exit 1
+    result_add check 配置 WARN mixed
+  }
+  # shellcheck source=/dev/null
+  source <(sed -n '/^ui_collect_stage$/,/^ui_stage_end$/p' "$FT")
+  [[ "${UI_TASK_STATE[baseline]}" == pass && "${UI_TASK_STATE[conformance]}" == warn ]]
+) >/dev/null
+check "配置核对前采集未到 100%，告警归属配置一致性核对" 0 "$?"
+(
+  stage_fixture pdf
+  KLBURN_LANG=en; KLB_SCOPE=full
+  REPORT_HTML="$RUN_DIR/report.html"; INTERNAL_HTML="$RAW_DIR/internal.html"
+  touch "$REPORT_HTML" "$INTERNAL_HTML"
+  have() { return 0; }
+  timeout() { [[ "$3" == "$REPORT_HTML" ]] && printf 'pdf' > "$4"; }
+  ui_stage_begin 5 Report pdf:PDF sync:Save >/dev/null
+  # shellcheck source=/dev/null
+  source <(sed -n '/^render_pdf() {$/,/^# .*校验清单$/p' "$FT") > "$RUN_DIR/conversion"
+  ui_stage_next sync >> "$RUN_DIR/conversion"
+  [[ "${UI_TASK_STATE[pdf]}" == pass && "$(<"$RUN_DIR/conversion")" != *Internal* &&
+     "$(<"$MAIN_LOG")" == *'DEBUG Internal PDF conversion failed'* && "$(<"$MAIN_LOG")" != *WARN* ]]
+)
+check "内部 PDF 失败只入 DEBUG，不污染英文下一帧与客户 PDF 状态" 0 "$?"
+(
+  source "$LIB/core.sh"
+  source "$LIB/ui.sh"
+  MAIN_LOG="$TMP/workers.log"; KLB_SCOPE=full; KLBURN_LANG=zh; UI_ASCII=0; KLB_TUI_ASCII=0
+  gpu_will_run=1; DURATION_SECONDS=1; CPU_SECS=1; MEM_SECS=1; GPU_SECS=1; burn_label="CPU + MEMORY + GPU"
+  pcie_mark_gpus_loaded() { :; }
+  stress_cpu() { info cpu-worker; }
+  stress_mem() { warn mem-worker; }
+  gpu_stress() { ok gpu-worker; }
+  progress_bar_concurrent() { printf 'dashboard'; }
+  # shellcheck source=/dev/null
+  source <(sed -n '/^    ui_is_unicode && UI_PINNED=1$/,/^    unset UI_PINNED$/p' "$FT") > "$TMP/workers.screen"
+  [[ "$(<"$TMP/workers.screen")" == dashboard && -z "${UI_PINNED:-}" &&
+     "$(grep -cE '(cpu|mem|gpu)-worker$' "$MAIN_LOG")" == 3 ]]
+)
+check "并发压测只在日志中记录子进程消息，不挤走仪表盘" 0 "$?"
+(
+  export LC_ALL=C.UTF-8
+  source "$LIB/core.sh"
+  source "$LIB/ui.sh"
+  source "$LIB/storage.sh"
+  KLBURN_LANG=zh; UI_ASCII=0; KLB_TUI_ASCII=0; FBTERM_DISPLAY=1
+  MAIN_LOG="$TMP/canvas.log"; RUN_DIR="$TMP/canvas"; RAW_DIR="$RUN_DIR/raw"
+  mkdir -p "$RAW_DIR"
+  KLB_CLOCK=12:34:56
+  unset SECONDS
+  C_RED=$'\033[1;31m'; C_GRN=$'\033[1;32m'; C_YEL=$'\033[1;33m'
+  C_CYN=$'\033[1;36m'; C_GRY=$'\033[1;30m'; C_BLD=$'\033[1m'; C_RST=$'\033[0m'
+  DISK_CAND=(/dev/sda /dev/sdb); DISK_INFO=('/dev/sda|1T|SSD|FICT|0|sata|gpt')
+  DISK_EXCLUDED=()
+  disk_io_rates() { printf 'sda 120 30 990\nsdb 50 5 10\n'; }
+  disk_temp_c() { printf '35'; }
+  date() { if [[ "$1" == +%s ]]; then echo 500; else echo "2026-12-15 12:34:56"; fi; }
+  for size in 60:24 99:25 102:36 192:43; do
+    COLS="${size%:*}"; ROWS="${size#*:}"
+    for color in 0 1; do
+      panel_palette "$color"
+      pref="$RUN_DIR/$size-$color"
+      select_scope <<< 1 > "$pref-scope"
+      select_duration <<< 2 > "$pref-duration"
+      ui_collect_stage > "$pref-start"
+      SECONDS=100
+      ui_stage_next sys >/dev/null
+      SECONDS=102
+      result_add demo 演示 SKIP 详情 >/dev/null
+      result_add demo2 演示 PASS 详情 >/dev/null
+      ui_stage_next mem >/dev/null
+      ui_stage_task mem warn >/dev/null
+      ui_stage_task sensors fail >/dev/null
+      ui_stage_task smart skip >/dev/null
+      ui_stage_task nic running >/dev/null
+      SECONDS=105
+      UI_STAGE_LINES=()
+      for i in {1..50}; do UI_STAGE_LINES+=("12:34:56 信息  样本-$i"); done
+      ui_stage_render > "$pref-stage"
+      ui_stage_end >/dev/null
+      config_review 0 <<< "" > "$pref-config"
+      dash_disk "$(panel_width)" STANDARD 顺序写入 15 60 > "$pref-disk"
+    done
+  done
+  KLB_SCOPE=info
+  ui_collect_stage > "$RUN_DIR/info"
+  # 只对照登记的任务，使用实际 scope_runs，绝不运行硬件命令。
+  ui_stage_begin() {
+    shift 2
+    local item
+    for item in "$@"; do printf '%s ' "${item%%:*}"; done
+    printf '\n'
+  }
+  for KLB_SCOPE in full cpu mem gpu disk; do
+    ui_bench_stage 1
+    ui_verify_stage
+  done > "$RUN_DIR/plan"
+  KLB_SCOPE=disk; ui_bench_stage 0 >> "$RUN_DIR/plan"
+)
+check "阶段任务按实际范围、写盘授权过滤" yes "$(python3 - "$TMP/canvas" <<'PY'
+from pathlib import Path
+import sys
+folder = Path(sys.argv[1])
+assert [s.strip() for s in (folder / "plan").read_text().splitlines()] == [
+    "bench_mem bench_gpu bench_cpu val_cpu val_gpu",
+    "smart_post disk_temp counters ecc throttle aer dmesg sel bmc_sensors pcie",
+    "bench_cpu val_cpu", "counters ecc throttle aer dmesg sel",
+    "bench_mem", "counters ecc aer dmesg sel",
+    "bench_gpu val_gpu", "counters aer dmesg sel pcie",
+    "bench_disk", "smart_post disk_temp counters aer dmesg sel", ""]
+info = (folder / "info").read_text()
+assert "02 配置核对" in info and "03 生成报告" in info
+assert all(label not in info for label in ["电源模块", "配置一致性核对", "基准验证", "满载烤机", "压后差分"])
+print("yes")
+PY
+)"
+check "菜单、任务、配置及硬盘仪表盘固定行数、颜色等价、无滚屏" yes "$(python3 - "$TMP/canvas" <<'PY'
+from pathlib import Path
+import re, sys, unicodedata
+folder = Path(sys.argv[1])
+def plain(s):
+    return re.sub(r"\033\[[0-9;]*[A-Za-z]", "", s)
+for size in ("60:24", "99:25", "102:36", "192:43"):
+    w, h = map(int, size.split(":"))
+    if w >= 100:
+        w -= 2
+    for screen in ("scope", "duration", "start", "stage", "config", "disk"):
+        off, on = [(folder / f"{size}-{color}-{screen}").read_text() for color in (0, 1)]
+        lines = plain(on).split("\n")
+        assert plain(off) == plain(on), (size, screen, "color")
+        assert len(lines) == h and lines[-1].strip(), (size, screen, len(lines))
+        assert all(sum(1 + (unicodedata.east_asian_width(c) in "WF") for c in line) <= w for line in lines), (size, screen)
+        assert "\033[44m" in on.splitlines()[0] and "\033[44" in on.splitlines()[-1]
+        if screen in ("scope", "duration", "config"):
+            assert f"\033[{h};1H" in on.splitlines()[-1] and "s]" in lines[-1]
+        elif screen == "disk":
+            assert "[03 满载烤机]" in lines[2] and "25%" in lines[4] and "1000 IOPS" in lines[-3]
+        elif screen == "start":
+            assert "0/12" in lines[4] and lines[7].count("○") == (2 if w >= 100 else 1)
+        else:
+            assert "33% 已完成 4/12 项 · 当前：网卡清单" in lines[4]
+            assert all(x in plain(on) for x in ("✓  系统", "▲  内存", "✗  传感器", "–  硬盘", "●  网卡", "进行中…", "3s", "2s"))
+            assert "样本-50" in lines[-3] and "样本-1 " not in plain(on) and "12:34:56" in lines[-1]
+print("yes")
+PY
+)"
 echo "=== 窄屏、收尾栏、预加载契约与 BMC 事件日志 ==="
 for lang in zh en; do
   narrow="$(
@@ -1009,7 +1252,7 @@ for lang in zh en; do
     RUN_DIR="$fixture"; REPORT_HTML="$fixture/report.html"
     panel_palette 1
     banner full; banner mem
-    select_scope <<< 1 2>&1; select_duration <<< 2 2>&1
+    select_scope <<< 1 2>&1; printf '\n'; select_duration <<< 2 2>&1; printf '\n'
     verdict_banner PASS mem; verdict_banner INFO info; verdict_banner FAIL full
     completion_details full; completion_footer full
   )"
