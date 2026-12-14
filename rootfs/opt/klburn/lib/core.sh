@@ -38,10 +38,43 @@ _log_raw() { { printf '%s\n' "$*" >> "$MAIN_LOG"; } 2>/dev/null || true; }
 ts()   { date '+%Y-%m-%d %H:%M:%S'; }
 tss()  { date '+%H:%M:%S'; }
 
-info() { printf '%s[%s]%s %s\n' "$C_CYN" "$(tss)" "$C_RST" "$*"; _log_raw "[$(ts)] INFO  $*"; }
-ok()   { printf '%s[%s] OK%s   %s\n' "$C_GRN" "$(tss)" "$C_RST" "$*"; _log_raw "[$(ts)] OK    $*"; }
-warn() { printf '%s[%s] WARN%s %s\n' "$C_YEL" "$(tss)" "$C_RST" "$*"; _log_raw "[$(ts)] WARN  $*"; }
-fail() { printf '%s[%s] FAIL%s %s\n' "$C_RED" "$(tss)" "$C_RST" "$*"; _log_raw "[$(ts)] FAIL  $*"; }
+# 英文原文只写一次。显示名只在中文控制台生效，不把报告详情带上屏。
+_log_message() {
+  local level="$1" text="$2" result_name="${3:-}" color label stamp raw_level
+  case "$level" in
+    OK)   color="$C_GRN"; label=" OK  " ;;
+    WARN) color="$C_YEL"; label=" WARN" ;;
+    FAIL) color="$C_RED"; label=" FAIL" ;;
+    *)    color="$C_CYN"; label="" ;;
+  esac
+  stamp="$(ts)"
+  printf -v raw_level '%-5s' "$level"
+  if [[ "$text" == *[!\ -~]* ]]; then
+    text="$(printf '%s' "$text" | LC_ALL=C tr -cd '\40-\176')"
+  fi
+  _log_raw "[$stamp] $raw_level $text"
+  if [[ "${KLBURN_LANG:-en}" == zh ]] && declare -F ui_is_cjk >/dev/null && ui_is_cjk; then
+    if [[ -n "$result_name" ]]; then
+      text="$result_name"
+    else
+      text="$(ui_log_t "$text")"
+    fi
+    case "$level" in
+      OK) label=" 通过" ;; WARN) label=" 告警" ;; FAIL) label=" 失败" ;;
+      INFO) label=" 信息"; [[ "${4:-}" != SKIP ]] || label=" 跳过" ;;
+    esac
+    if [[ -n "${UI_STAGE:-}" ]]; then
+      ui_stage_log "$label" "$text" "${stamp##* }"
+      return
+    fi
+  fi
+  printf '%s[%s]%s%s %s\n' "$color" "${stamp##* }" "$label" "$C_RST" "$text"
+}
+
+info() { _log_message INFO "$*"; }
+ok()   { _log_message OK "$*"; }
+warn() { _log_message WARN "$*"; }
+fail() { _log_message FAIL "$*"; }
 dbg()  { _log_raw "[$(ts)] DEBUG $*"; }
 
 # RUN_DIR 就绪后调用，把早期日志并进去
@@ -195,14 +228,11 @@ result_add() {
       >> "$RUN_DIR/results.jsonl"
   fi
 
-  # 屏幕上只打 id 和状态，绝不打 detail —— detail 是给报告用的中文，
-  # Linux 文本控制台显示不了中文，直接输出会变成一屏 ◆◆◆。
-  # 中文原文完整保存在 results.jsonl 里，最终进 report.html。
   case "$status" in
-    "$ST_PASS") ok   "$id" ;;
-    "$ST_FAIL") fail "$id" ;;
-    "$ST_SKIP") info "$id: SKIPPED" ;;
-    *)          warn "$id" ;;
+    "$ST_PASS") _log_message OK   "$id" "$name" ;;
+    "$ST_FAIL") _log_message FAIL "$id" "$name" ;;
+    "$ST_SKIP") _log_message INFO "$id: SKIPPED" "$name" SKIP ;;
+    *)          _log_message WARN "$id" "$name" ;;
   esac
 }
 
@@ -992,9 +1022,22 @@ console_quiet_off() {
 
 # FbTerm 1.7 sets TERM=linux; mark only the child it starts on its own PTY.
 # DejaVu supplies Latin and box drawing, Noto supplies double-cell Chinese.
-KLB_FBTERM_CMD=(fbterm '--font-names=DejaVu Sans Mono,Noto Sans Mono CJK SC'
-  --font-size=15 --font-width=9 --font-height=18 --color-background=0
-  -- /usr/bin/env TERM=fbterm KLBURN_FBTERM=1)
+fbterm_configure() {
+  local size="${KLB_FB_SIZE:-}" px=15 width=9 height=18 x
+  if [[ -z "$size" && -r /sys/class/graphics/fb0/virtual_size ]]; then
+    size="$(</sys/class/graphics/fb0/virtual_size)"
+  fi
+  if [[ "$size" =~ ^([0-9]{1,6})[,x]([0-9]{1,6})$ ]] && (( 10#${BASH_REMATCH[2]} > 0 )); then
+    x=$((10#${BASH_REMATCH[1]}))
+    if (( x > 2048 )); then px=28; width=17; height=34
+    elif (( x > 1600 )); then px=22; width=13; height=26
+    elif (( x > 1024 )); then px=18; width=11; height=22
+    fi
+  fi
+  KLB_FBTERM_CMD=(fbterm '--font-names=DejaVu Sans Mono,Noto Sans Mono CJK SC'
+    "--font-size=$px" "--font-width=$width" "--font-height=$height" --color-background=0
+    -- /usr/bin/env TERM=fbterm KLBURN_FBTERM=1)
+}
 
 run_console() {
   local entry="$1" terminal marker requested="${KLBURN_LANG:-en}" active=""
@@ -1015,6 +1058,7 @@ run_console() {
   # FbTerm hides the kernel cursor by writing to stdin. A fresh O_RDWR open
   # also keeps its O_NONBLOCK changes off the parent console.
   local rc=0
+  fbterm_configure
   KLB_FB_MARKER="$marker/started" KLBURN_FBTERM_VT="$terminal" LC_ALL=C.UTF-8 \
     "${KLB_FBTERM_CMD[@]}" /bin/bash "$entry" <> /proc/self/fd/0 || rc=$?
   if [[ -e "$marker/started" ]]; then

@@ -66,6 +66,7 @@ MUTATIONS=(
 "psn-overmatch${S}包含 PSN 的有效序列号被误删${S}test-phase1${S}$RT/lib/core.sh${S}mut_psn_overmatch"
 "customer-json-wear${S}客户结构化交付包含寿命字段${S}test-report-render${S}$RT/report/customer_export.py${S}mut_customer_json_wear"
 "customer-json-empty${S}客户结构化交付丢失真实设备${S}test-phase1${S}$RT/report/customer_export.py${S}mut_customer_json_empty"
+"screen-event-time${S}事件时间错误跟随当前时钟${S}test-ui-h2plus${S}$RT/lib/ui.sh${S}mut_screen_event_time"
 "screen-event-leak${S}工程传输事件进入现场屏幕${S}test-ui-h2plus${S}$RT/lib/ui.sh${S}mut_screen_event_leak"
 "screen-online-lost${S}授权在线提示消失${S}test-phase1${S}$RT/lib/ui.sh${S}mut_screen_online_lost"
 "disk-console-restores-blanking${S}中文终端退出后不恢复原有禁用熄屏策略${S}test-disk-console${S}$RT/lib/storage.sh${S}mut_disk_console_restores_blanking"
@@ -405,6 +406,12 @@ mut_customer_json_empty() {
   replace_line "$RT/report/customer_export.py" \
     '        "hardware": hw_list,' \
     '        "hardware": [],'
+}
+
+mut_screen_event_time() {
+  replace_line "$RT/lib/ui.sh" \
+    '    ev_ts = stamp[1] if stamp else "--:--:--"' \
+    '    ev_ts = clock_txt'
 }
 
 mut_screen_event_leak() {

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# KLBurn 2.0.0 H2+ Open-Right Cold-Cyan 2-Column ANSI-16 Cockpit & i18n 回归测试
+# KLBurn 2.1.0 H2+ Open-Right Cold-Cyan 2-Column ANSI-16 Cockpit & i18n 回归测试
 #
 #   ./tests/test-ui-h2plus.sh
 #
@@ -36,7 +36,7 @@ print(bad)
 ' "$expected" <<< "$text"
 }
 
-KLBURN_VERSION="2.0.0"
+KLBURN_VERSION="2.1.0"
 PRODUCT_NAME="KLBurn"
 BRAND_TAGLINE="Server Factory Burn-in Test"
 KLB_CLOCK="14:30:18"
@@ -171,7 +171,7 @@ done
 
 zh_120="$(dash_telemetry_panel 120 "$TMP/telemetry_burn.json" "STANDARD" 612 900)"
 check "zh 120列顶栏含 KLBURN、SN、USB 已挂载与时钟" "yes" \
-  "$([[ "$zh_120" == *"KLBURN 2.0.0 · 全量"* && "$zh_120" == *"SN: KL2609A04182"* && "$zh_120" == *"● USB 已挂载"* && "$zh_120" == *"14:30:18"* ]] && echo yes || echo no)"
+  "$([[ "$zh_120" == *"KLBURN 2.1.0 · 全量"* && "$zh_120" == *"SN: KL2609A04182"* && "$zh_120" == *"● USB 已挂载"* && "$zh_120" == *"14:30:18"* ]] && echo yes || echo no)"
 check "zh 120列含 4 步阶段步进器与 68% 进度条" "yes" \
   "$([[ "$zh_120" == *"01 硬件采集 ✓"* && "$zh_120" == *"02 满载烤机 10:12 / 15:00"* && "$zh_120" == *"68%"* && "$zh_120" == *"剩余 04:48"* ]] && echo yes || echo no)"
 check "zh 120列 CPU 与 内存 双列并排在同一行" "1" \
@@ -280,12 +280,23 @@ for scenario in pipe ssh serial tty; do
           serial) export KLBURN_FBTERM_VT=/dev/ttyS0 TERM=linux ;;
           tty) unset KLBURN_FBTERM ;;
         esac
-        script -qec "bash '$TMP/probe-palette.sh'" /dev/null ;;
+        if [[ "$OSTYPE" == darwin* ]]; then
+          python3 - "$TMP/probe-palette.sh" <<'PY'
+import os, pty, subprocess, sys
+master, slave = pty.openpty()
+result = subprocess.run(["bash", sys.argv[1]], stdin=slave, stdout=slave, stderr=slave, check=True)
+sys.stdout.buffer.write(os.read(master, 65536))
+os.close(slave)
+os.close(master)
+PY
+        else
+          script -qec "bash '$TMP/probe-palette.sh'" /dev/null
+        fi ;;
     esac
   ) > "$TMP/palette-$scenario"
   check "$scenario 不触发 fbterm 私有调色或 VT 切换" 0 "$(tr -d '\r\n' < "$TMP/palette-$scenario")"
 done
-check "正常帧零背景色" "0" "$(python3 -c '
+check "普通终端正常帧零背景色" "0" "$(python3 -c '
 import re, sys
 s = sys.stdin.read()
 bad = 0
@@ -564,7 +575,7 @@ EOF
 KLBURN_LANG=en; KLB_DISK_CJK=1; UI_ASCII=0; KLB_TUI_ASCII=0; panel_palette 1
 p1f_plain="$(dash_telemetry_panel 120 "$TMP/telemetry_phase1_fail.json" "STANDARD" 1800 1800 | strip_ansi)"
 check "EN 模式 aer=['PASS','FAIL'] / sel={'delta':2} / bert=null 安全渲染为 FAULT" "yes" \
-  "$([[ "$p1f_plain" == *"AER FAIL"* && "$p1f_plain" == *"SEL +2"* && "$p1f_plain" == *"BERT --"* && "$p1f_plain" == *"FAULT"* ]] && echo yes || echo no)"
+  "$([[ "$p1f_plain" == *"AER FAIL"* && "$p1f_plain" == *"SEL +2"* && "$p1f_plain" == *"BERT PENDING"* && "$p1f_plain" == *"FAULT"* ]] && echo yes || echo no)"
 
 echo
 echo "=== 8. disk-confirm-console.sh 字体与 UTF-8 接线 ==="
@@ -766,6 +777,105 @@ info_uni_col="$(verdict_banner PASS info)"
 info_uni_plain="$(printf '%s' "$info_uni_col" | strip_ansi)"
 check "Unicode info 档结论屏不含绿色 1;32m 且标明非合格结论" "yes" \
   "$([[ "$info_uni_col" != *"1;32m"* && "$info_uni_plain" == *"这不是合格结论"* ]] && echo yes || echo no)"
+echo "=== 11. 现场宽屏、真实事件时间与未知读数 ==="
+ROWS=43; COLS=192
+check "fbterm 宽屏不受 160 列上限" 190 "$(panel_width)"
+check "普通终端仍保留 120 列上限" 120 "$(FBTERM_DISPLAY=0; panel_width)"
+jq '.mem.verified_bytes=null | .aer=null | .sel=[] | .bert=null
+    | .psu[0].slot="PSU0_Output_Powe" | .psu[1].slot="PSU1 Input Power"
+    | .gpu[0] += {model:"NVIDIA GeForce RTX 4090",temp_c:34,power_w:23,
+        link:{speed:"2.5 GT/s PCIe",width:16,max_speed:"16 GT/s PCIe",max_width:16}}
+    | .events=[range(1;10) | {name:("事件"+tostring),code:"stress_gpu",time:("2026-12-01 10:00:0"+tostring),status:"PASS"}]' \
+    "$TMP/telemetry_burn.json" > "$TMP/photo.json"
+photo_col="$(dash_telemetry_panel 190 "$TMP/photo.json" STANDARD 600 1800)"
+photo="$(printf '%s' "$photo_col" | strip_ansi)"
+check "43 行宽屏页脚固定在末行" 43 "$(wc -l <<< "$photo" | tr -d ' ')"
+check "190 列行宽" 0 "$(check_disp_width 190 "$photo")"
+check "顶栏与页脚具有蓝灰背景" 2 "$(grep -cF $'\033[44m' <<< "$photo_col")"
+check "宽屏去色后一致" "$photo" "$(panel_palette 0; dash_telemetry_panel 190 "$TMP/photo.json" STANDARD 600 1800)"
+check "时间轨仅显示末八条真实时间" yes \
+  "$([[ "$photo" == *10:00:02*10:00:09*现场监测* && "$photo" != *10:00:01* ]] && echo yes)"
+check "无样本显示压测中与待复查" yes \
+  "$([[ "$photo" == *'校验状态 压测中'*'AER 待复查'*'SEL 待复查'*'BERT 待复查'* && "$photo" != *总线正常* ]] && echo yes)"
+check "电源传感器后缀去除" yes "$([[ "$photo" == *'PSU0 270W'*'PSU1 260W'* && "$photo" != *Powe* ]] && echo yes)"
+check "进度条填满可用列，趋势线扩为 32 格" yes "$(python3 -c '
+import re,sys
+s=sys.stdin.read()
+print("yes" if re.search("[▬―]{160,}  33%",s) and len(re.findall("[▁-█]{32}",s)) == 2 else "no")
+' <<< "$photo")"
+for w in 80 100 114 120 142 190; do
+  card="$(dash_telemetry_panel "$w" "$TMP/photo.json" STANDARD 600 1800 | strip_ansi)"
+  check "$w 列保留完整卡名、节能状态与就绪标记" yes \
+    "$([[ "$card" == *'0000:41:00.0'*'NVIDIA GeForce RTX 4090'*'Gen1×16 节能'*'● 就绪'* ]] && echo yes)"
+done
+check "英文串口使用 ACTIVE、PENDING、IDLE" yes \
+  "$(UI_ASCII=1; panel_palette 0; ascii="$(dash_telemetry_panel 142 "$TMP/photo.json" STANDARD 600 1800)"
+     [[ "$ascii" == *ACTIVE*'Gen1x16 IDLE'*PENDING* ]] && echo yes)"
+jq '.gpu[0].power_w=220 | .events[8].time=null' "$TMP/photo.json" > "$TMP/busy.json"
+busy="$(dash_telemetry_panel 142 "$TMP/busy.json" STANDARD 600 1800 | strip_ansi)"
+check "高功耗降速不提示节能，缺失时间不伪造" yes "$([[ "$busy" != *节能* && "$busy" == *'--:--:--'* ]] && echo yes)"
+echo "=== 12. 掉卡、显存 ECC、PCIe 上限与内存终态 ==="
+jq '.gpu = [.gpu[0], (.gpu[0] + {bdf:"0000:42:00.0",driver:"lost"}),
+           (.gpu[0] + {bdf:"0000:43:00.0",driver:"failed",gsp:"failed"})]
+    | .gpu[0].ecc = {ce:123,ue:2} | del(.gpu[0].link.max_width)' "$TMP/photo.json" > "$TMP/lost.json"
+lost_col="$(dash_telemetry_panel 114 "$TMP/lost.json" STANDARD 600 1800)"
+lost="$(strip_ansi <<< "$lost_col")"
+check "114 列在线数扣除掉卡和驱动故障，分别计数" yes \
+  "$([[ "$lost" == *'1 / 3 在线'*'1 掉卡 · 1 固件异常'* ]] && echo yes)"
+check "掉卡计数标红、卡行红轨并反显总线失联" yes \
+  "$([[ "$lost_col" == *$'\033[1;31m1 掉卡 · 1 固件异常'* &&
+      "$(grep '0000:42:00.0' <<< "$lost_col")" == $'\033[1;31m▎'*$'\033[41;1;37m 掉卡: 总线失联 '* ]] && echo yes)"
+check "114 列显存 ECC 完整保留 UE 计数与型号" yes \
+  "$([[ "$lost" == *'NVIDIA GeForce RTX 4090'*'CE 123 / UE 2'*'● 就绪'* ]] && echo yes)"
+check "114 列混合异常行宽" 0 "$(check_disp_width 114 "$lost")"
+check "缺最大宽度、掉卡或驱动故障均不标节能" yes \
+  "$([[ "$lost" == *'Gen1×16'* && "$lost" != *节能* ]] && echo yes)"
+jq '.gpu = [.gpu[0] + {driver:"lost",gsp:"failed"}]' "$TMP/lost.json" > "$TMP/overlap.json"
+overlap="$(panel_palette 0; dash_telemetry_panel 114 "$TMP/overlap.json" STANDARD 600 1800)"
+check "同一卡掉线且 GSP 异常只计掉卡，在线数为零" yes \
+  "$([[ "$overlap" == *'基线: 0 / 1 在线'*'1 掉卡 · 0 固件异常'*'掉卡: 总线失联'* ]] && echo yes)"
+
+jq '(.gpu[1].ecc, .gpu[2].ecc) = .gpu[0].ecc
+    | .gpu += [.gpu[0] + {bdf:"0000:44:00.0",ecc:{ce:3,ue:0}}]' "$TMP/lost.json" > "$TMP/narrow-ue.json"
+for w in 71 80; do
+  narrow_ue="$(dash_telemetry_panel "$w" "$TMP/narrow-ue.json" STANDARD 600 1800)"
+  ue_row="$(grep -F '0000:41:00.0' <<< "$narrow_ue")"
+  check "$w 列省略 ECC 时显存 UE 红轨反显且不显示就绪" yes \
+    "$([[ "$ue_row" == $'\033[1;31m▎'*$'\033[41;1;37m 故障: 显存UE '* && "$ue_row" != *就绪* ]] && echo yes)"
+  check "$w 列掉卡和 GSP 故障优先，只有 CE 的卡保留就绪" yes \
+    "$([[ "$narrow_ue" == *'0000:42:00.0'*'掉卡: 总线失联'*'0000:43:00.0'*'故障: GSP 异常'*'0000:44:00.0'*'● 就绪'* ]] && echo yes)"
+  narrow_en="$(UI_ASCII=1; panel_palette 0; dash_telemetry_panel "$w" "$TMP/narrow-ue.json" STANDARD 600 1800)"
+  check "$w 列英文串口显示显存 UE 故障并保持行宽" yes \
+    "$([[ "$narrow_en" == *'0000:41:00.0'*'FAIL: ECC UE'*'0000:42:00.0'* && "$(check_disp_width "$w" "$narrow_en")" == 0 ]] && echo yes)"
+done
+jq '.gpu |= .[:2] | .gpu[0].ecc = {ce:1234567,ue:456}' "$TMP/lost.json" > "$TMP/lost-only.json"
+lost_en="$(KLBURN_LANG=en; dash_telemetry_panel 114 "$TMP/lost-only.json" STANDARD 600 1800)"
+check "英文仅掉卡时计数仍红色，反显 LOST" yes \
+  "$([[ "$lost_en" == *'1/2 ONLINE'*$'\033[1;31m1 DROP · 0 GSP/DRV FAULT'*$'\033[41;1;37m FAIL: LOST '* ]] && echo yes)"
+check "显存 ECC 超过 15 列改用紧凑计数" yes "$([[ "$lost_en" == *'CE1234567/UE456'* ]] && echo yes)"
+jq '.gpu[0].ecc = {ce:12345678,ue:123456789012345}' "$TMP/lost-only.json" > "$TMP/large-ue.json"
+large_ue="$(dash_telemetry_panel 114 "$TMP/large-ue.json" STANDARD 600 1800)"
+check "超长 UE 计数优先保留完整数字" yes "$([[ "$large_ue" == *'UE123456789012345'* ]] && echo yes)"
+lost_ascii="$(UI_ASCII=1; panel_palette 0; dash_telemetry_panel 114 "$TMP/lost-only.json" STANDARD 600 1800)"
+check "英文串口掉卡和未知宽度无误报" yes \
+  "$([[ "$lost_ascii" == *'1 DROP / 0 GSP/DRV FAULT'*'FAIL: LOST'* && "$lost_ascii" != *IDLE* ]] && echo yes)"
+for status in PASS:通过 FAIL:失败 WARN:告警 SKIP:跳过; do
+  jq --arg st "${status%:*}" '.events = [{code:"stress_mem",status:$st}] + .events' \
+    "$TMP/photo.json" > "$TMP/mem-end.json"
+  mem_zh="$(panel_palette 0; dash_telemetry_panel 142 "$TMP/mem-end.json" STANDARD 600 1800)"
+  mem_en="$(UI_ASCII=1; panel_palette 0; dash_telemetry_panel 142 "$TMP/mem-end.json" STANDARD 600 1800)"
+  check "并发压测未结束时内存已${status#*:}，中英文均显示终态" yes \
+    "$([[ "$mem_zh" == *"校验状态 ${status#*:}"* && "$mem_en" == *"Check ${status%:*}"* ]] && echo yes)"
+done
+
+KLBURN_GPU_PRELOAD_STATE="$TMP/preload"
+printf '%s\n' STATE=ready CARDS=2 USABLE=1 PM=1 DETAIL=ready > "$KLBURN_GPU_PRELOAD_STATE"
+check "预加载状态含可用卡数与持久模式" yes "$([[ "$(_gpu_preload_status)" == *就绪*1/2*持久模式*开启* ]] && echo yes)"
+printf '%s\n' STATE=failed DETAIL=nvidia_smi_missing > "$KLBURN_GPU_PRELOAD_STATE"
+check "驱动加载失败有原因" yes "$([[ "$(_gpu_preload_status)" == *失败*缺少*nvidia-smi* ]] && echo yes)"
+check "菜单初选与方向键移动均高亮" yes \
+  "$(menu="$(select_duration <<< $'\033[B\n' 2>&1)"
+     [[ "$menu" == *$'\033[44m'$'\033[1;32m▎'*'> '*'[2]'*'标准'*$'\033[44m'$'\033[1;36m▎'*'> '*'[3]'*'加长'* ]] && echo yes)"
 FBTERM_DISPLAY=0; panel_palette 0
 
 echo

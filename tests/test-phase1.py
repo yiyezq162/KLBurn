@@ -55,6 +55,184 @@ class PhaseOneTests(unittest.TestCase):
             [r["seq"] for r in state.last_rows(self.run / "events.jsonl")], [1, 2, 3]
         )
 
+    def test_gpu_snapshot_backfills_by_device_before_live_samples(self):
+        (self.raw / "gpu-lspci.txt").write_text(
+            "0000:42:00.0 VGA compatible controller [0300]: NVIDIA Corporation "
+            "AD102 [GeForce RTX 4090] [10de:2684]\n"
+            "0000:43:00.0 3D controller [0302]: NVIDIA Corporation GH100 [10de:2330]\n"
+        )
+        self.assertEqual(state.snapshot(self.run, 1)["gpu"][0]["model"],
+                         "NVIDIA GeForce RTX 4090")
+        (self.raw / "gpu-smi-full.txt").write_text(
+            "GPU 00000000:42:00.0\n"
+            "    Product Name : NVIDIA GeForce RTX 4090\n"
+            "    Fan Speed : 0 %\n"
+            "    Temperature\n        GPU Current Temp : 32 C\n"
+            "    GPU Power Readings\n        Instantaneous Power Draw : 18.5 W\n"
+            "    Clocks\n        SM : 210 MHz\n"
+            "    Max Clocks\n        SM : 2520 MHz\n"
+            "    ECC Errors\n        Volatile\n            SRAM Correctable : 0\n"
+            "        Aggregate\n            SRAM Correctable : 7\n"
+        )
+        (self.raw / "gpu-index-bdf.txt").write_text(
+            "1, 00000000:42:00.0\n0, 00000000:43:00.0\n"
+        )
+        (self.raw / "deep").mkdir()
+        (self.raw / "deep/nvidia-inventory.csv").write_text(
+            "index, name, uuid\n0, NVIDIA H100 PCIe, GPU-fict\n"
+        )
+        data = state.snapshot(self.run, 2)
+        a, b = data["gpu"]
+        self.assertEqual(
+            (a["model"], a["temp_c"], a["power_w"], a["clock_mhz"],
+             a["fan_pct"], a["ecc"], a["driver"]),
+            ("NVIDIA GeForce RTX 4090", 32, 18.5, 210, 0, {"ecc_ce_sram": 0}, "ready"),
+        )
+        self.assertEqual((b["model"], b["driver"], b["temp_c"]),
+                         ("NVIDIA H100 PCIe", "ready", None))
+        sysfs = self.run / "sys"
+        dev = sysfs / "bus/pci/devices/0000:42:00.0"
+        dev.mkdir(parents=True)
+        (dev / "driver").symlink_to("/drivers/nvidia")
+        for attr, reading in {
+            "current_link_speed": "2.5 GT/s PCIe", "current_link_width": "8",
+            "max_link_speed": "16.0 GT/s PCIe", "max_link_width": "16",
+        }.items():
+            (dev / attr).write_text(reading)
+        state.Hardware(sysfs).enrich(data, self.raw)
+        self.assertEqual(a["driver"], "ready")
+        self.assertEqual(a["link"], dict(speed="2.5 GT/s PCIe", width=8,
+                                         max_speed="16.0 GT/s PCIe", max_width=16))
+        self.assertIsNone(b["link"])
+        (self.run / "gpu_metrics.csv").write_text(
+            "index,name,temp_c,power_w,clock_sm_mhz,fan_pct,pci_bus_id\n"
+            "1,NVIDIA GeForce RTX 4090,65,350,2400,,00000000:42:00.0\n"
+        )
+        (self.raw / "gpu-driver-mismatch-bdfs.txt").write_text("0000:43:00.0\n")
+        live, mismatch = state.snapshot(self.run, 3)["gpu"]
+        self.assertEqual((live["temp_c"], live["fan_pct"], live["ecc"]),
+                         (65, None, {"ecc_ce_sram": 0}))
+        self.assertEqual(mismatch["driver"], "unsupported")
+
+    def test_gpu_missing_rounds_clear_readings_and_recover(self):
+        (self.raw / "gpu-lspci.txt").write_text(
+            "0000:42:00.0 VGA compatible controller [0300]: NVIDIA AD102 [10de:2684]\n"
+            "0000:43:00.0 3D controller [0302]: NVIDIA GH100 [10de:2330]\n"
+        )
+        (self.raw / "gpu-index-bdf.txt").write_text("0, 00000000:42:00.0\n1, 00000000:43:00.0\n")
+        metrics = self.run / "gpu_metrics.csv"
+        metrics.write_text(
+            "time,index,name,temp_c,power_w,clock_sm_mhz,fan_pct,pci_bus_id,ecc_ce_sram\n"
+            "15:23:05,0,NVIDIA Test 0,70,300,2400,60,00000000:42:00.0,5\n"
+            "15:23:05,1,NVIDIA Test 1,60,200,1900,40,00000000:43:00.0,0\n"
+        )
+
+        def readings(card):
+            return tuple(card[key] for key in ("temp_c", "power_w", "clock_mhz", "fan_pct"))
+
+        self.assertEqual(readings(state.snapshot(self.run, 1)["gpu"][0]), (70, 300, 2400, 60))
+        rounds = (
+            # Multiple errors at one timestamp count as one round. GPU 1 stays online.
+            "15:23:10,No devices were found\n"
+            "15:23:10,Unable to determine device handle\n"
+            "15:23:10,1,NVIDIA Test 1,61,210,1950,42,00000000:43:00.0,0\n",
+            # A missing card counts even when no error row accompanies the other card.
+            "15:23:15,1,NVIDIA Test 1,62,220,1990,43,00000000:43:00.0,0\n",
+            "15:23:20,No devices were found\n",
+        )
+        for seq, (lines, driver) in enumerate(zip(rounds, ("ready", "ready", "lost")), 2):
+            with self.subTest(round=seq - 1):
+                with metrics.open("a") as stream:
+                    stream.write(lines)
+                first, second = state.snapshot(self.run, seq)["gpu"]
+                self.assertEqual(readings(first), (None, None, None, None))
+                self.assertEqual((first["driver"], first["model"], first["ecc"]),
+                                 (driver, "NVIDIA Test 0", {"ecc_ce_sram": 5}))
+                self.assertEqual(second["driver"], "ready")
+                self.assertEqual(second["temp_c"], {2: 61, 3: 62, 4: None}[seq])
+        # The next round identifies the recovered card by its mapped index.
+        with metrics.open("a") as stream:
+            stream.write("15:23:25,0,NVIDIA Test 0,64,240,2100,50,,\n")
+        first, _ = state.snapshot(self.run, 5)["gpu"]
+        self.assertEqual((first["driver"], readings(first)), ("ready", (64, 240, 2100, 50)))
+        self.assertEqual(first["ecc"], {"ecc_ce_sram": 5})
+        (self.raw / "gpu-delta.txt").write_text("0000:42:00.0|FAIL|init\n")
+        (self.raw / "dmesg-errors.txt").write_text("NVRM: 0000:42:00.0 GSP boot failed\n")
+        (self.raw / "gpu-driver-mismatch-bdfs.txt").write_text("0000:43:00.0\n")
+        first, second = state.snapshot(self.run, 6)["gpu"]
+        self.assertEqual((first["driver"], first["gsp"], second["driver"]),
+                         ("failed", "failed", "unsupported"))
+
+    def test_gpu_empty_dynamic_rows_count_as_missing(self):
+        (self.raw / "gpu-lspci.txt").write_text(
+            "0000:42:00.0 VGA compatible controller [0300]: NVIDIA AD102 [10de:2684]\n"
+        )
+        metrics = self.run / "gpu_metrics.csv"
+        metrics.write_text(
+            "time,index,name,temp_c,power_w,clock_sm_mhz,fan_pct,pci_bus_id,ecc_ce_sram\n"
+            "15:23:05,0,Test GPU,70,300,2400,60,00000000:42:00.0,5\n"
+            "15:23:10,0,Test GPU,69,,[N/A],,00000000:42:00.0,\n"
+        )
+        card = state.snapshot(self.run, 1)["gpu"][0]
+        self.assertEqual(tuple(card[k] for k in ("temp_c", "power_w", "clock_mhz", "fan_pct")),
+                         (69, None, None, None))
+        self.assertEqual(card["driver"], "ready")
+        for missing, stamp in enumerate(("15:23:15", "15:23:20", "15:23:25"), 1):
+            with self.subTest(missing=missing):
+                with metrics.open("a") as stream:
+                    stream.write(f"{stamp},0,Test GPU,,[N/A],,,00000000:42:00.0,\n")
+                card = state.snapshot(self.run, missing + 1)["gpu"][0]
+                self.assertEqual(
+                    tuple(card[k] for k in ("temp_c", "power_w", "clock_mhz", "fan_pct")),
+                    (None, None, None, None),
+                )
+                self.assertEqual(card["driver"], "lost" if missing == 3 else "ready")
+                self.assertEqual((card["model"], card["ecc"]), ("Test GPU", {"ecc_ce_sram": 5}))
+        with metrics.open("a") as stream:
+            stream.write("15:23:30,0,Test GPU,,,,0,00000000:42:00.0,\n")
+        card = state.snapshot(self.run, 5)["gpu"][0]
+        self.assertEqual((card["driver"], card["temp_c"], card["fan_pct"]), ("ready", None, 0))
+
+    def test_event_timestamp_verified_memory_and_unsampled_ras(self):
+        manifest = state.read(self.run / "run_manifest.json")
+        state.atomic(self.run / "run_manifest.json", dict(manifest, scope="full"))
+        results = self.run / "results.jsonl"
+        state.append(results, dict(id="collect_system", status="PASS",
+                                   time="2026-12-14 23:59:58", mono_ms=100))
+        state.append(results, dict(id="verify_aer", status="SKIP", mono_ms=110))
+        data = state.snapshot(self.run, 1)
+        self.assertEqual(data["events"][0]["time"], "23:59:58")
+        self.assertIsNone(data["events"][1]["time"])
+        self.assertEqual([data[k] for k in ("aer", "sel", "bert")], [None] * 3)
+        self.assertIsNone(data["mem"]["verified_bytes"])
+        (self.raw / "stress").mkdir()
+        (self.raw / "stress/mem-stressapptest.log").write_text(
+            "Stats: Memory Copy: 128.5M at 400MB/s\nStats: Memory Copy: 999M at "
+        )
+        state.append(results, dict(id="verify_bert_delta", status="WARN",
+                                   time="00:00:06", mono_ms=120))
+        data = state.snapshot(self.run, 2)
+        self.assertEqual(data["bert"], ["WARN"])
+        self.assertEqual(data["events"][-1]["time"], "00:00:06")
+        self.assertEqual(data["mem"]["verified_bytes"], int(128.5 * 1048576))
+        (self.raw / "counters-pre.txt").write_text("AER 0000:42:00.0 4 0 0\n")
+        sysfs = self.run / "sys"
+        dev = sysfs / "bus/pci/devices/0000:42:00.0"
+        dev.mkdir(parents=True)
+        hardware = state.Hardware(sysfs)
+        hardware.enrich(data, self.raw)
+        self.assertIsNone(data["aer"])
+        (dev / "aer_dev_correctable").write_text("RxErr 5\nTOTAL_ERR_COR 5\n")
+        hardware.enrich(data, self.raw)
+        self.assertEqual(data["aer"], ["WARN"])
+        (dev / "aer_dev_fatal").write_text("TOTAL_ERR_FATAL 1\n")
+        data = state.snapshot(self.run, 3)
+        hardware.enrich(data, self.raw)
+        self.assertEqual(data["aer"], ["FAIL"])
+        state.append(self.run / "metrics.jsonl", dict(group="mem", key="verified_bytes",
+                                                     value="4294967297"))
+        self.assertEqual(state.snapshot(self.run, 3)["mem"]["verified_bytes"], 4294967297)
+
     def test_frozen_archive_resume_and_verified_receipt(self):
         (self.raw / "evidence").write_bytes(os.urandom(8192))
         state.update(self.run, state="complete")

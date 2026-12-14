@@ -17,6 +17,7 @@ from inventory import fallback_temps, SLOT
 from gpu_events import BDF
 
 LIVE = Path(os.environ.get("KLBURN_RUNTIME_DIR", "/run/klburn"))
+GPU_LOST_ROUNDS = 3  # Match the console's GPU_LOST_ROUNDS default.
 
 
 def read(path, default=None):
@@ -209,10 +210,145 @@ def csv_tail(path):
     with path.open() as f:
         keys = next(csv.reader([f.readline()]))
     return [
-        dict(zip(keys, row))
+        dict(zip((key.strip() for key in keys), (value.strip() for value in row)))
         for row in csv.reader(lines)
         if len(row) == len(keys) and row != keys
     ]
+
+
+def gpu_inventory(raw, cards):
+    """Backfill readings by PCI address, or by an explicitly mapped UUID/index."""
+    by_uuid, by_index = {}, {}
+    fields = {
+        "GPU Current Temp": "temp_c",
+        "Power Draw": "power_w",
+        "Instantaneous Power Draw": "power_w",
+        "Average Power Draw": "power_w",
+        "SM": "clock_mhz",
+        "Fan Speed": "fan_pct",
+    }
+    ecc_fields = {
+        "SRAM Correctable": "ecc_ce_sram",
+        "SRAM Uncorrectable Parity": "ecc_ue_sram_parity",
+        "SRAM Uncorrectable SEC-DED": "ecc_ue_sram_secded",
+        "DRAM Correctable": "ecc_ce_dram",
+        "DRAM Uncorrectable": "ecc_ue_dram",
+    }
+    card = None
+    section = None
+    volatile = False
+    for line in tail(raw / "gpu-smi-full.txt", 2 << 20):
+        if line.startswith("GPU "):
+            address = BDF.search(line)
+            card = cards.get(address[1].lower()) if address else None
+            section, volatile = None, False
+            if card is not None:
+                card["driver"] = "ready"
+        if card is None or not line.startswith(" "):
+            continue
+        label, sep, value = (part.strip() for part in line.partition(":"))
+        indent = len(line) - len(line.lstrip())
+        if not sep:
+            if indent == 4:
+                section = label
+            elif indent == 8:
+                volatile = label == "Volatile"
+            continue
+        if not value or value in ("N/A", "[N/A]", "Not Supported", "[Not Supported]"):
+            continue
+        if label == "Product Name":
+            card["model"] = value
+        elif label == "GPU UUID":
+            by_uuid[value] = card
+        elif label == "GSP Firmware Version":
+            card["gsp"] = value
+        elif label in fields and (label != "SM" or section == "Clocks"):
+            field = fields[label]
+            if card[field] is None or label == "Instantaneous Power Draw":
+                card[field] = number(value.split()[0])
+        elif section == "ECC Errors" and volatile and label in ecc_fields:
+            reading = number(value.split()[0])
+            if reading is not None:
+                if card["ecc"] is None:
+                    card["ecc"] = {}
+                card["ecc"][ecc_fields[label]] = reading
+
+    for line in tail(raw / "gpu-index-bdf.txt"):
+        index, _, bus = line.partition(",")
+        address = BDF.search(bus)
+        if address and address[1].lower() in cards:
+            by_index[index.strip()] = cards[address[1].lower()]
+    for row in csv_tail(raw / "deep/nvidia-inventory.csv"):
+        address = BDF.search(row.get("pci.bus_id", ""))
+        if address:
+            card = cards.get(address[1].lower())
+        else:
+            card = by_uuid.get(row.get("uuid")) or by_index.get(row.get("index"))
+        if card is not None:
+            card["driver"] = "ready"
+            if row.get("name") not in (None, "", "N/A", "[N/A]"):
+                card["model"] = row["name"]
+    return by_index
+
+
+def gpu_samples(path, cards, by_index):
+    """Apply samples in append order, including rounds made up of error rows."""
+    fields = {
+        "temp_c": "temp_c", "power_w": "power_w",
+        "clock_mhz": "clock_sm_mhz", "fan_pct": "fan_pct",
+    }
+    last_seen = {bdf: 0 for bdf, card in cards.items() if card["driver"] == "ready"}
+    last_seen.update((card["bdf"], 0) for card in by_index.values())
+    try:
+        stream = path.open(errors="replace")
+    except FileNotFoundError:
+        return
+    with stream:
+        keys = next(csv.reader([stream.readline()]))
+        if not keys:
+            return
+        keys = [key.strip() for key in keys]
+        timestamp, sample_round = None, 0
+        for line in stream:
+            if not line.endswith("\n"):
+                break
+            values = next(csv.reader([line]))
+            if not values:
+                continue
+            stamp = values[0].strip() if keys[0] == "time" else ""
+            if keys[0] == "time" and not re.fullmatch(r"\d{2}:\d{2}:\d{2}", stamp):
+                continue
+            if stamp != timestamp:
+                timestamp = stamp
+                sample_round += 1
+            if len(values) != len(keys):
+                continue
+            row = dict(zip(keys, (value.strip() for value in values)))
+            index = row.get("index", "")
+            if not index.isdecimal():
+                continue
+            address = BDF.fullmatch(row.get("pci_bus_id", ""))
+            card = cards.get(address[1].lower()) if address else by_index.get(index)
+            if card is None:
+                continue
+            readings = {field: number(row.get(column)) for field, column in fields.items()}
+            if all(value is None for value in readings.values()):
+                continue
+            last_seen[card["bdf"]] = sample_round
+            card.update(readings, driver="ready")
+            if row.get("name"):
+                card["model"] = row["name"]
+            ecc = {key: reading for key, value in row.items()
+                   if key.startswith("ecc_") and (reading := number(value)) is not None}
+            if ecc:
+                card["ecc"] = (card["ecc"] or {}) | ecc
+    for bdf, seen in last_seen.items():
+        missing_rounds = sample_round - seen
+        if missing_rounds:
+            card = cards[bdf]
+            card.update(dict.fromkeys(fields))
+            if missing_rounds >= GPU_LOST_ROUNDS and card["driver"] not in ("failed", "unsupported"):
+                card["driver"] = "lost"
 
 
 def upload_status(run, m):
@@ -270,11 +406,16 @@ def snapshot(run, seq):
         "check_dimm_serial": "内存序列号核对",
         "collect_system": "硬件清单采集",
         "verify_dmesg": "硬件事件复查",
+        "verify_aer": "PCIe AER 复查",
+        "verify_sel": "BMC 事件日志复查",
+        "verify_bert_boot": "BERT 固件历史记录",
+        "verify_bert_delta": "BERT 硬件事件复查",
     }
     data["events"] = [
         {
             "seq": r["seq"],
             "mono_ms": r["mono_ms"],
+            "time": (r.get("time") or "")[-8:] or None,
             "code": r["id"],
             "name": milestones[r["id"]],
             "status": r["status"],
@@ -342,14 +483,20 @@ def snapshot(run, seq):
             for e in last_rows(run / "metrics.jsonl")
             if e.get("group") == "mem"
         }
-        stress = "".join(tail(raw / "stress/mem-stressapptest.log"))
+        stress = "".join(line for line in tail(raw / "stress/mem-stressapptest.log")
+                         if line.endswith("\n"))
         copied = re.findall(
             r"Stats: (?:Completed:|Memory Copy:) ([\d.]+)M (?:in|at) ", stress
         )
+        verified = metrics.get("verified_bytes")
+        if verified is not None and str(verified).isdecimal():
+            verified = int(verified)
+        else:
+            verified = int(float(copied[-1]) * 1048576) if copied else None
         data["mem"] = dict(
             topology=topology,
             coverage_pct=number(metrics.get("占识别容量", "").rstrip("%")),
-            verified_bytes=int(float(copied[-1]) * 1048576) if copied else None,
+            verified_bytes=verified,
             edac_ce=number(latest.get("ecc_ce")),
             edac_ue=number(latest.get("ecc_ue")),
             serial_duplicates=number(metrics.get("序列号重复组数")),
@@ -358,11 +505,17 @@ def snapshot(run, seq):
         cards = {}
         for line in tail(raw / "gpu-lspci.txt"):
             parts = line.strip().split(None, 1)
-            if len(parts) != 2:
+            if len(parts) != 2 or not (address := BDF.fullmatch(parts[0])):
                 continue
-            cards[parts[0].lower()] = dict(
-                bdf=parts[0].lower(),
-                model=parts[1],
+            bdf = address[1].lower()
+            pci_name = re.sub(r"^NVIDIA Corporation\s+", "NVIDIA ", parts[1].partition("]: ")[2])
+            models = re.findall(r"\[([^\[\]:]+)\]", pci_name)
+            model = models[-1] if models else pci_name.partition(" [")[0] or None
+            if models and not model.startswith("NVIDIA "):
+                model = "NVIDIA " + model
+            cards[bdf] = dict(
+                bdf=bdf,
+                model=model,
                 link=None,
                 temp_c=None,
                 power_w=None,
@@ -372,31 +525,8 @@ def snapshot(run, seq):
                 driver=None,
                 gsp=None,
             )
-        current = None
-        for line in tail(raw / "gpu-smi-full.txt", 2 << 20):
-            if line.startswith("GPU "):
-                address = BDF.search(line)
-                current = cards.get(address[1].lower()) if address else None
-            elif current is not None and "GSP Firmware Version" in line:
-                version = line.partition(":")[2].strip()
-                current["gsp"] = version if version and version != "N/A" else None
-        for row in csv_tail(run / "gpu_metrics.csv"):
-            bdf = (
-                row.get("pci_bus_id", "").lower().removeprefix("0000")
-                if len(row.get("pci_bus_id", "")) == 16
-                else row.get("pci_bus_id", "").lower()
-            )
-            if bdf not in cards:
-                continue
-            cards[bdf].update(
-                model=row["name"],
-                driver="ready",
-                temp_c=number(row["temp_c"]),
-                power_w=number(row["power_w"]),
-                clock_mhz=number(row["clock_sm_mhz"]),
-                fan_pct=number(row.get("fan_pct")),
-                ecc={k: number(v) for k, v in row.items() if k.startswith("ecc_")},
-            )
+        by_index = gpu_inventory(raw, cards)
+        gpu_samples(run / "gpu_metrics.csv", cards, by_index)
         for line in tail(raw / "dmesg-errors.txt"):
             for bdf, card in cards.items():
                 if bdf in line and "GSP boot" in line:
@@ -434,12 +564,15 @@ def snapshot(run, seq):
             p["share_pct"] = 100 * p["watts"] / total if total else None
         if sensor.exists():
             data["psu_sample_ns"] = sensor.stat().st_mtime_ns
-        for k, stem in (
-            ("aer", "verify_aer"),
-            ("sel", "verify_sel"),
-            ("bert", "verify_bert"),
+        for k, ids in (
+            ("aer", ("verify_aer",)),
+            ("sel", ("verify_sel",)),
+            ("bert", ("verify_bert_boot", "verify_bert_delta")),
         ):
-            data[k] = [r["status"] for r in results if r["id"].startswith(stem)] or None
+            data[k] = [
+                r["status"] for r in results
+                if r["id"] in ids and r["status"] in ("PASS", "WARN", "FAIL")
+            ] or None
     data["psu_inventory"] = (
         inventory.get("psu", []) if scope in ("full", "info") else []
     )
@@ -537,17 +670,20 @@ def main():
     elif cmd == "publish":
         previous = read(LIVE / "telemetry.json", {})
         data = snapshot(run, previous.get("seq", 0) + 1)
+        Hardware().enrich(data, run / "raw")
         if previous.get("client_run_id") == data["client_run_id"]:
             for key in ("cpu", "power_w", "sample_mono_ms"):
                 if key in previous:
                     data[key] = previous[key]
         if (run / (run.name + ".html")).is_file():
+            clock_valid = read(run / "run_manifest.json")["clock_quality"] != "invalid"
             data["events"].append(
                 dict(
                     code="report_saved",
                     name="检测报告已保存",
                     status="PASS",
                     mono_ms=mono(),
+                    time=time.strftime("%H:%M:%S") if clock_valid else None,
                     seq=None,
                 )
             )

@@ -842,14 +842,20 @@ collect_ipmi() {
 # 清日志是不可逆的，而 SEL 恰恰是我们判定 verify_sel 的依据 ——
 # 自动清就等于把自己的证据先销毁掉。
 bmc_clear_sel() {
+  local zh=0 prompt="  Type yes to clear the SEL >"
+  if ui_is_cjk; then
+    zh=1
+    prompt="  输入 yes 并按回车以清除 SEL >"
+    if [[ -t 1 ]]; then screen_home; screen_end; fi
+  fi
   if ! have ipmitool; then
-    printf '  %sipmitool not available - cannot talk to the BMC.%s\n' "$C_YEL" "$C_RST"
+    printf '  %s%s%s\n' "$C_YEL" "$(ui_log_t "ipmitool not available - cannot talk to the BMC.")" "$C_RST"
     return 1
   fi
 
   # 先确认 BMC 真的在，别让操作员对着一台没有 BMC 的机器等超时
   if ! timeout 60 ipmitool mc info >/dev/null 2>&1; then
-    printf '  %sNo BMC detected on this machine (no IPMI interface).%s\n' "$C_YEL" "$C_RST"
+    printf '  %s%s%s\n' "$C_YEL" "$(ui_log_t "No BMC detected on this machine (no IPMI interface).")" "$C_RST"
     return 1
   fi
 
@@ -857,45 +863,69 @@ bmc_clear_sel() {
   before="$(timeout 60 ipmitool sel list 2>/dev/null | grep -c .)"
   [[ "$before" =~ ^[0-9]+$ ]] || before=0
 
-  printf '\n'
-  printf '  %s+----------------------------------------------------------+%s\n' "$C_YEL$C_BLD" "$C_RST"
-  printf '  %s|  CLEAR BMC EVENT LOG (SEL)                               |%s\n' "$C_YEL$C_BLD" "$C_RST"
-  printf '  %s+----------------------------------------------------------+%s\n' "$C_YEL$C_BLD" "$C_RST"
-  printf '  Entries currently in the SEL : %s%s%s\n' "$C_BLD" "$before" "$C_RST"
-  printf '  This erases the BMC EVENT LOG ONLY.\n'
-  printf '  BMC settings (network, users, thresholds) are %sNOT%s touched.\n' "$C_BLD" "$C_RST"
-  printf '  %sThis cannot be undone.%s\n' "$C_RED$C_BLD" "$C_RST"
-  printf '  %sNote: vendor-specific audit/operation logs are not covered by IPMI.%s\n\n' "$C_GRY" "$C_RST"
+  if (( zh )); then
+    printf '\n  %s清除 BMC 事件日志（SEL）%s\n' "$C_YEL$C_BLD" "$C_RST"
+    printf '  当前日志共有 %s%s%s 条记录。\n' "$C_BLD" "$before" "$C_RST"
+    printf '  本操作只清除事件日志，不更改 BMC 网络、用户或阈值设置。\n'
+    printf '  %s清除后无法恢复。%s\n' "$C_RED$C_BLD" "$C_RST"
+    printf '  %s厂商独立的审计和操作日志不在 IPMI 清除范围内。%s\n\n' "$C_GRY" "$C_RST"
+  else
+    printf '\n'
+    printf '  %s+----------------------------------------------------------+%s\n' "$C_YEL$C_BLD" "$C_RST"
+    printf '  %s|  CLEAR BMC EVENT LOG (SEL)                               |%s\n' "$C_YEL$C_BLD" "$C_RST"
+    printf '  %s+----------------------------------------------------------+%s\n' "$C_YEL$C_BLD" "$C_RST"
+    printf '  Entries currently in the SEL : %s%s%s\n' "$C_BLD" "$before" "$C_RST"
+    printf '  This erases the BMC EVENT LOG ONLY.\n'
+    printf '  BMC settings (network, users, thresholds) are %sNOT%s touched.\n' "$C_BLD" "$C_RST"
+    printf '  %sThis cannot be undone.%s\n' "$C_RED$C_BLD" "$C_RST"
+    printf '  %sNote: vendor-specific audit/operation logs are not covered by IPMI.%s\n\n' "$C_GRY" "$C_RST"
+  fi
 
-  # 和硬盘破坏性写用同一道门槛：必须原样打出 yes。
+  # 只接受完整的 yes，忽略大小写和首尾空白。
   # 打错 / 直接回车 / 超时，一律当成不清。
   local answer=""
-  if ! read_line_countdown answer 60 "  Type yes to clear the SEL >"; then
-    printf '  %sNo input - SEL left untouched.%s\n' "$C_GRY" "$C_RST"
+  if ! read_line_countdown answer 60 "$prompt"; then
+    printf '  %s%s%s\n' "$C_GRY" "$(ui_log_t "No input - SEL left untouched.")" "$C_RST"
     return 1
   fi
-  local norm="${answer//[[:space:]]/}"
-  if [[ "${norm,,}" != "yes" ]]; then
-    printf '  %sNot confirmed - SEL left untouched.%s\n' "$C_GRY" "$C_RST"
+  if [[ ! "${answer,,}" =~ ^[[:space:]]*yes[[:space:]]*$ ]]; then
+    printf '  %s%s%s\n' "$C_GRY" "$(ui_log_t "Not confirmed - SEL left untouched.")" "$C_RST"
     return 1
   fi
 
-  printf '  Clearing ...\n'
+  printf '  %s\n' "$(ui_log_t "Clearing ...")"
   if ! timeout 120 ipmitool sel clear >/dev/null 2>&1; then
-    printf '  %sSEL clear command failed (BMC refused or timed out).%s\n' "$C_RED" "$C_RST"
+    printf '  %s%s%s\n' "$C_RED" "$(ui_log_t "SEL clear command failed (BMC refused or timed out).")" "$C_RST"
     return 1
   fi
 
   # BMC 清 SEL 是异步的，清完立刻读往往还是旧数字。等一下再复核。
   sleep 3
-  after="$(timeout 60 ipmitool sel list 2>/dev/null | grep -c .)"
-  [[ "$after" =~ ^[0-9]+$ ]] || after=0
+  local listing
+  if ! listing="$(timeout 60 ipmitool sel list 2>/dev/null)"; then
+    if (( zh )); then
+      printf '  %sSEL 复读失败，无法确认清除结果。%s\n' "$C_YEL" "$C_RST"
+    else
+      printf '  %sSEL read failed - unable to verify the clear operation.%s\n' "$C_YEL" "$C_RST"
+    fi
+    return 1
+  fi
+  after="$(awk 'NF {n++} END {print n+0}' <<< "$listing")"
 
   if (( after == 0 )); then
-    printf '  %sSEL cleared: %s entries -> 0.%s\n' "$C_GRN$C_BLD" "$before" "$C_RST"
+    if (( zh )); then
+      printf '  %sSEL 已清空，原有 %s 条记录。%s\n' "$C_GRN$C_BLD" "$before" "$C_RST"
+    else
+      printf '  %sSEL cleared: %s entries -> 0.%s\n' "$C_GRN$C_BLD" "$before" "$C_RST"
+    fi
     return 0
   fi
   # 清了但没清空：有些 BMC 会立刻补一条"SEL 被清空"的记录，那是正常的。
+  if (( zh )); then
+    printf '  %sSEL 现有 %s 条记录，清除前为 %s 条。%s\n' "$C_YEL" "$after" "$before" "$C_RST"
+    printf '  %s部分 BMC 会立即记录一次日志重置事件，属于正常现象。%s\n' "$C_GRY" "$C_RST"
+    return 0
+  fi
   printf '  %sSEL now has %s entries (was %s).%s\n' "$C_YEL" "$after" "$before" "$C_RST"
   printf '  %sSome BMCs immediately log a "Log Area Reset" entry - that is normal.%s\n' \
     "$C_GRY" "$C_RST"

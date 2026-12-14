@@ -87,7 +87,10 @@ section "STEP 1  LOCATE REPORT STORAGE"
 if ! mount_data_partition; then
   printf '\n'
   printf '%s' "$C_YEL$C_BLD"
-  cat <<'EOF'
+  if ui_is_cjk; then
+    printf '  未找到 U 盘数据分区。报告暂存于 /tmp/klburn-out，断电前请复制。\n  请检查 U 盘第二分区是否为 exFAT，卷标是否为 KLBURN。\n'
+  else
+    cat <<'EOF'
   ##############################################################
   #  WARNING: NO USB DATA PARTITION FOUND                      #
   #                                                            #
@@ -101,6 +104,7 @@ if ! mount_data_partition; then
   #  off the machine before powering down.                     #
   ##############################################################
 EOF
+  fi
   printf '%s\n' "$C_RST"
   sleep 6
 fi
@@ -161,6 +165,7 @@ fi
 if (( CLOCK_SUSPECT )); then warn "RTC predates this media. Test time is unknown."; fi
 
 # ---------------------------------------------------------------- 采集
+ui_stage_begin 1 "内存清单与配置核对"
 section "PHASE 1/3  MEMORY INVENTORY"
 mem_collect
 
@@ -169,9 +174,13 @@ mem_collect
 MEM_ABORT=0
 if ! mem_require_dimms; then
   MEM_ABORT=1
+  ui_stage_end
   printf '\n'
   printf '%s' "$C_RED$C_BLD"
-  cat <<'EOF'
+  if ui_is_cjk; then
+    printf '  未读取到内存条明细，本轮无效。请检查 BIOS 或更换机器重测。\n'
+  else
+    cat <<'EOF'
   ##############################################################
   #  NO MEMORY DETAIL COULD BE READ FROM THIS BOARD            #
   #                                                            #
@@ -183,6 +192,7 @@ if ! mem_require_dimms; then
   #  could not read it. Re-test, or try another machine.       #
   ##############################################################
 EOF
+  fi
   printf '%s\n' "$C_RST"
   sleep 5
 fi
@@ -213,6 +223,7 @@ TEST_START_TS="$(date '+%Y-%m-%d %H:%M:%S')"
 TEST_START_EPOCH="$(date +%s)"
 
 if (( MEM_ABORT == 0 )); then
+  ui_stage_begin 2 "内存压测"
   section "PHASE 2/3  MEMORY BURN-IN  ($(fmt_dur "$MEM_BURN_SECONDS"))"
   run_state phase burn
   stress_init
@@ -221,7 +232,13 @@ if (( MEM_ABORT == 0 )); then
   # 整机盘用的是同一个函数，判定口径一模一样。
   ( stress_mem "$MEM_BURN_SECONDS" ) &
   BURN_PID=$!
-  mem_progress "$BURN_PID" "$MEM_BURN_SECONDS"
+  if ui_is_cjk; then
+    while IFS= read -r progress; do
+      info "$progress"
+    done < <(mem_progress "$BURN_PID" "$MEM_BURN_SECONDS")
+  else
+    mem_progress "$BURN_PID" "$MEM_BURN_SECONDS"
+  fi
   wait "$BURN_PID" 2>/dev/null || true
   BURN_PID=""
 fi
@@ -231,6 +248,7 @@ TEST_ELAPSED=$(( $(date +%s) - TEST_START_EPOCH ))
 
 # ---------------------------------------------------------------- 复查
 if (( MEM_ABORT == 0 )); then
+  ui_stage_begin 3 "内存复查"
   run_state phase verify
   section "PHASE 3/3  POST-TEST CHECK"
   collect_counters "post"
@@ -243,6 +261,7 @@ if (( MEM_ABORT == 0 )); then
 fi
 
 # ---------------------------------------------------------------- 元数据
+ui_stage_begin 4 "生成报告"
 run_state phase report
 cat > "$RUN_DIR/meta.json.tmp" <<EOF
 {
@@ -315,6 +334,7 @@ run_state publish
 #
 # 整机结论只看有没有 FAIL，而且**一条判定都没有不算通过** ——
 # 和整机盘同一条规矩，走 jq 解析 JSON，不做文本匹配（一号不变量）。
+ui_stage_end
 completion_frame="$(
   BRAND_COMPACT=1
   OVERALL="PASS"

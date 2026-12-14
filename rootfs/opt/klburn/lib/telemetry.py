@@ -121,6 +121,35 @@ class Hardware:
             row["trend_c"] = list(trend)
         return list(sockets.values())
 
+    def aer_since_baseline(self, raw):
+        baseline = re.findall(
+            r"^AER ([\da-f]{4}:[\da-f]{2}:[\da-f]{2}\.[0-7]) (\d+) (\d+) (\d+)$",
+            text(raw / "counters-pre.txt"), re.M,
+        )
+        statuses = []
+        for bdf, *before in baseline:
+            dev = self.sysfs / "bus/pci/devices" / bdf
+            deltas = []
+            for kind, count in zip(("correctable", "fatal", "nonfatal"), before):
+                total = re.search(
+                    r"^TOTAL_ERR_\w+\s+(\d+)$",
+                    text(dev / ("aer_dev_" + kind)), re.M,
+                )
+                if total and int(total[1]) >= int(count):
+                    deltas.append(int(total[1]) - int(count))
+                else:
+                    deltas.append(None)
+            if any(deltas[1:]):
+                statuses.append("FAIL")
+            elif deltas[0]:
+                statuses.append("WARN")
+            elif deltas == [0, 0, 0]:
+                statuses.append("PASS")
+        # An all-clear needs a complete read for every device in the baseline.
+        if len(statuses) < len(baseline):
+            statuses = [status for status in statuses if status != "PASS"]
+        return statuses or None
+
     def enrich(self, data, raw):
         if data["scope"] in ("full", "cpu", "info"):
             measured = self.sockets()
@@ -171,14 +200,18 @@ class Hardware:
                 continue
             dev = self.sysfs / "bus/pci/devices" / bdf
             driver = dev / "driver"
-            if gpu["driver"] not in ("failed", "unsupported") and driver.is_symlink():
+            if gpu["driver"] is None and driver.is_symlink():
                 gpu["driver"] = driver.resolve().name
-            speed = text(dev / "current_link_speed")
-            if speed:
-                gpu["link"] = {
-                    "speed": speed,
-                    "width": value(dev / "current_link_width"),
-                }
+            link = {
+                "speed": text(dev / "current_link_speed") or None,
+                "width": value(dev / "current_link_width"),
+                "max_speed": text(dev / "max_link_speed") or None,
+                "max_width": value(dev / "max_link_width"),
+            }
+            if any(reading is not None for reading in link.values()):
+                gpu["link"] = link
+        if data["scope"] == "full" and data["aer"] is None:
+            data["aer"] = self.aer_since_baseline(raw)
         if data["psu"]:
             stamp = data.get("psu_sample_ns")
             if stamp != self.last_sensors:

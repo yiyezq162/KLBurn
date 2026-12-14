@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Confirmation behavior only; fake device names, never run fio or touch disks."""
 import pathlib
+import re
+import unicodedata
 import subprocess
 import tempfile
 import unittest
@@ -51,7 +53,101 @@ def run_tty(script, inputs=''):
     return out.decode('utf-8', 'replace'), proc.returncode
 
 
+def disk_fixture(count, rows=36, cols=114, excluded=0, lang="zh"):
+    return f"""
+ROWS={rows}; COLS={cols}; FBTERM_DISPLAY=1
+KLBURN_LANG={lang}; KLB_DISK_CJK={int(lang == 'zh')}
+DISK_CAND=(); DISK_INFO=()
+for ((i=1; i<={count}; i++)); do
+  printf -v dev '/dev/FAKE%03d' "$i"
+  DISK_CAND+=("$dev")
+  DISK_INFO+=("$dev|1T|Very long model 机械硬盘 ABCDEFGHIJK|FICT0123456789ABCDEF|1|sata|gpt")
+done
+for ((i=1; i<={excluded}; i++)); do
+  DISK_EXCLUDED+=("/dev/skip$i|1G|Excluded|the KLBurn USB stick itself")
+done
+confirm_disk_write 4
+"""
+
+
+def frames(output):
+    for frame in output.split('\x1b[H\x1b[J')[1:]:
+        yield re.sub(r'\x1b\[[0-9;]*[Km]', '', frame).replace('\r\n', '\n')
+
+
 class DiskConsoleTests(unittest.TestCase):
+    def test_both_gates_fit_24_disks_in_36_rows(self):
+        for cols, lang in ((114, 'zh'), (71, 'zh'), (80, 'en')):
+            with self.subTest(cols=cols, lang=lang):
+                out, rc = run_tty(disk_fixture(24, cols=cols, lang=lang), 'y\nyes\n')
+                self.assertEqual(rc, 0, out)
+                self.assertIn('\x1b[1;31m', out)
+                first, final = frames(out)
+                labels = (('警告：破坏性', '输入 y 或 yes 继续'), ('最终警告', '输入 y 或 yes 确认覆盖')) \
+                    if lang == 'zh' else (('WARNING:', 'Type y or yes to continue'), ('FINAL WARNING', 'Type y or yes to ERASE'))
+                for frame, (warning, prompt) in zip((first, final), labels):
+                    self.assertIn(warning, frame)
+                    self.assertIn(prompt, frame)
+                    visible = frame.count('/dev/FAKE')
+                    self.assertTrue(0 < visible < 24)
+                    self.assertIn(f'另有 {24-visible} 块盘，按 [v]' if lang == 'zh'
+                                  else f'{24-visible} more disks. Press [v]', frame)
+                    # The countdown repaints one line with CR. Include the input and ENTER.
+                    before = frame[:frame.index('\n', frame.rindex(prompt))]
+                    self.assertLess(before.count('\n') + 1, 36, frame)
+                    for line in before.splitlines():
+                        width = sum(1 + (unicodedata.east_asian_width(ch) in 'WF') for ch in line)
+                        self.assertLessEqual(width, cols, line)
+                if lang == 'en':
+                    self.assertTrue(out.isascii())
+
+    def test_paging_returns_to_same_gate_and_shows_all_devices(self):
+        out, rc = run_tty(disk_fixture(52, excluded=10), 'v\n\ny\nVv\nyes\n')
+        self.assertEqual(rc, 0, out)
+        first, a, b, again, final, c, d, last = frames(out)
+        for left, right, before, after in ((a, b, first, again), (c, d, final, last)):
+            self.assertIn('[1/2]', left)
+            self.assertIn('[2/2]', right)
+            self.assertIn('已排除', right)
+            self.assertIn('/dev/skip10', right)
+            self.assertEqual(re.findall(r'/dev/FAKE\d+', left + right),
+                             [f'/dev/FAKE{i:03}' for i in range(1, 53)])
+            self.assertEqual(before.split('\r')[0], after.split('\r')[0])
+            for frame in (left, right, before, after):
+                self.assertLess(frame.count('\n'), 36, frame)
+
+    def test_listing_never_authorizes_or_bypasses_either_gate(self):
+        for keys in ('v\n\n', 'vqy\nn\n', 'y\nVq\n', 'vy\nyes\n'):
+            with self.subTest(keys=keys):
+                result = run(disk_fixture(24), keys)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn('confirmed by operator', result.stdout)
+
+    def test_viewing_does_not_restart_authorization_timeout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            clock = f"""
+# Enter the viewer within budget, return after the original deadline.
+date() {{
+  if [[ "$1" == +%s ]]; then
+    echo tick >> '{tmp}/ticks'
+    if (( $(wc -l < '{tmp}/ticks') <= 3 )); then echo 100; else echo 105; fi
+  else
+    command date "$@"
+  fi
+}}
+"""
+            result = run(clock + disk_fixture(24), 'vqy\ny\n')
+            self.assertIn('翻页', result.stdout)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn('最终警告', result.stdout)
+
+    def test_eight_disks_fit_default_view_without_pager(self):
+        result = run(disk_fixture(8, rows=25, excluded=2).replace('ROWS=25', 'unset ROWS'), 'yes\ny\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('[v]', result.stdout)
+        self.assertEqual(result.stdout.count('/dev/FAKE'), 16)
+        self.assertIn('已排除', result.stdout)
+
     def test_terminal_nonblocking_input_does_not_leak_to_parent(self):
         for terminal_rc in (0, 1, 124):
             with self.subTest(terminal_rc=terminal_rc):

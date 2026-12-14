@@ -472,10 +472,19 @@ check "fbterm 子进程重复静音也不会覆盖原级别，退出只恢复一
      dmesg() { echo "$*" >> "$TMP/printk"; }
      console_quiet_on; console_quiet_off; console_quiet_off
      cat "$TMP/printk")"
+for spec in "bad 15 9 18" "1024,768 15 9 18" "1025,768 18 11 22" "1600x900 18 11 22" \
+            "1601,900 22 13 26" "2048,1080 22 13 26" "3840,2160 28 17 34"; do
+  read -r size px fw fh <<< "$spec"
+  check "fbterm 分辨率 $size 字号和字格" "--font-size=$px --font-width=$fw --font-height=$fh" \
+    "$(KLB_FB_SIZE="$size"; fbterm_configure; printf '%s' "${KLB_FBTERM_CMD[*]:2:3}")"
+done
 # 用假 printk 文件、假 dmesg 和子进程模拟 fbterm，跳过机器本身的 VT 检查。
 printf '6 4 1 7\n' > "$TMP/level"
-sed -e "s|/proc/sys/kernel/printk|$TMP/level|g" \
-    -e '/^  \[\[ -r \/sys\/class\/tty\/console\/active /,/^  \[\[ "\$terminal" =~ /c\  terminal=/dev/tty1' \
+fixture_stdin=/proc/self/fd/0
+[[ "$OSTYPE" != darwin* ]] || fixture_stdin=/dev/null
+sed -e "s|/proc/sys/kernel/printk|$TMP/level|g" -e "s|/proc/self/fd/0|$fixture_stdin|g" \
+    -e '/^  \[\[ -r \/sys\/class\/tty\/console\/active /,/^  \[\[ "\$terminal" =~ /c\
+  terminal=/dev/tty1' \
     "$LIB/core.sh" > "$TMP/console.sh"
 check "原生控制台 exec 重跑后仍恢复最初级别并清除保存值" $'-n 1\n-n 6' \
   "$(source "$TMP/console.sh"
@@ -489,8 +498,8 @@ for entry in factory-test.sh memtest.sh; do
   (
     source "$TMP/console.sh"
     dmesg() { echo "$*" >> "$TMP/$entry.printk"; }
-    KLB_FBTERM_CMD=(bash -c '[[ "$KLB_FB_PRINTK" == 6 ]] || exit 3
-      : > "$KLB_FB_MARKER"; exit 42')
+    fbterm_configure() { KLB_FBTERM_CMD=(bash -c '[[ "$KLB_FB_PRINTK" == 6 ]] || exit 3
+      : > "$KLB_FB_MARKER"; exit 42'); }
     sed -n '/^trap console_quiet_off EXIT$/p' "$LIB/../$entry" > "$TMP/parent-trap.sh"
     source "$TMP/parent-trap.sh"
     run_console "$entry"
@@ -621,7 +630,7 @@ panel_palette 1
 check "大字标题是冷青色的（H2+ Cold-Cyan）" "yes" \
       "$(if [[ "$(brand_bar 80 x)" == *$'\033[1;36m'* ]]; then echo yes; else echo no; fi)"
 # 反显（背景色）在真控制台上是一整条扎眼的色块，和 ASCII 框线是两种视觉语言。
-check "界面上任何地方都不许用反显/背景色" "0" \
+check "普通终端的标题条不使用反显/背景色" "0" \
       "$(brand_bar 80 x | grep -c '4[0-7]m' || true)"
 check "去掉转义码之后和不上色时一字不差" "$BIG" \
       "$(brand_bar 80 'CONFIGURATION REVIEW' | strip_ansi)"
@@ -672,8 +681,10 @@ for entry in factory-test memtest; do
       # shellcheck source=/dev/null
       source <(sed -n '/^completion_frame=/,$p' "$LIB/../$entry.sh") <<< r
     )"
+    pass_text="PASS 12"; warn_text="WARN 12"
+    if [[ "$language" == zh ]]; then pass_text="通过 12"; warn_text="告警 12"; fi
     check "$entry $language 收尾保留结论、报告与按键，隐藏内部 ID" yes \
-      "$([[ "$end_screen" == $'\033[H\033[J'* && "$end_screen" == *"PASS 12"* && "$end_screen" == *"WARN 12"* && "$end_screen" == *'example.invalid/s/'* && "$end_screen" == *'[t]'* && "$end_screen" != *collect_* ]] && echo yes || echo no)"
+      "$([[ "$end_screen" == $'\033[H\033[J'* && "$end_screen" == *"$pass_text"* && "$end_screen" == *"$warn_text"* && "$end_screen" == *'example.invalid/s/'* && "$end_screen" == *'[t]'* && "$end_screen" != *collect_* ]] && echo yes || echo no)"
     check "$entry $language 80x24 收尾屏最多占 22 行" yes "$(python3 -c '
 import re, sys, unicodedata
 lines = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", sys.stdin.read()).splitlines()
@@ -720,6 +731,19 @@ check "六个选项键 [1]~[6] 都在" "6" \
       "$(declare -f select_scope | grep -oE '\[[1-6]\]' | sort -u | grep -c . || true)"
 check "启动菜单有独立的 [0] Shell 入口" "1" \
       "$(declare -f select_scope | grep -cF '[0]' || true)"
+check "范围向下并回车选择 CPU" cpu \
+  "$(select_scope <<< $'\033[B\n' >/dev/null 2>&1; echo "$KLB_SCOPE")"
+check "范围向上可选维护终端" 0 "$(menu_pick 1 2 6 test 0 <<< $'\033[A\n' 2>/dev/null)"
+check "时长连续向上循环至八小时" 28800 \
+  "$(select_duration <<< $'\033[A\033[A\r' >/dev/null 2>&1; echo "$DURATION_SECONDS")"
+check "F5 不泄漏数字 5，继续读直选键" 3 "$(menu_pick 1 2 6 test 0 <<< $'\033[15~3' 2>/dev/null)"
+check "F9 不泄漏数字 0，回车保留高亮" 2 "$(menu_pick 1 2 6 test 0 <<< $'\033[B\033[20~\n' 2>/dev/null)"
+check "CSI 参数和中间字节、SS3 功能键整体忽略，SS3 方向键仍可选" 3 \
+  "$(menu_pick 2 2 6 test <<< $'\033[?1;5 $z\033O1;2P\033OB\n' 2>/dev/null)"
+check "串口分段送达的 F5 不泄漏数字" 4 \
+  "$(menu_pick 1 3 6 test 0 < <(printf '\033[1'; sleep 0.35; printf '5~4') 2>/dev/null)"
+check "方向键后数字仍然立即生效" 4 "$(menu_pick 2 2 6 test <<< $'\033[B4' 2>/dev/null)"
+check "移动后超时仍回到默认项" 1 "$(printf '\033[B' | menu_pick 1 1 6 test 0 2>/dev/null)"
 # 真正喂按键，防止只加了文字却仍把 0 当无效键，或污染时长菜单。
 check "范围选择允许零键" "0" "$(printf 0 | menu_pick 1 2 6 test 0 2>/dev/null)"
 check "时长选择忽略零键并继续读正常键" "3" "$(printf 03 | menu_pick 2 2 6 test 2>/dev/null)"
@@ -936,6 +960,137 @@ check "收尾真实 FAIL 红字、WARN 黄字，优先列出故障" yes \
 # 它就会把测试自己的 ok() 顶掉 —— 屏幕上一行行打勾、PASS 一个都不加，
 # 最后汇总"通过 0 项，失败 0 项"，而 run-all 只看得到那一行。
 # 本套件第一次跑就是这么绿的（§11-13）。
+echo "=== 中文阶段、双语日志与硬盘双确认 ==="
+(
+  source "$LIB/core.sh"
+  source "$LIB/ui.sh"
+  source "$LIB/storage.sh"
+  MAIN_LOG="$TMP/localize.log"; RUN_DIR="$TMP/localize"; RAW_DIR="$RUN_DIR/raw"
+  mkdir -p "$RAW_DIR"
+  export LC_ALL=C.UTF-8
+  KLBURN_LANG=zh; KLB_DISK_CJK=1; FBTERM_DISPLAY=1; KLB_SCOPE=full
+  COLS=144; ROWS=36; panel_palette 0
+  ui_stage_begin 1 "硬件采集" > /dev/null
+  section "PHASE 1/5  HARDWARE INVENTORY" >/dev/null
+  info "Collecting system / board / CPU / memory ..." > "$TMP/stage-start"
+  for n in {1..12}; do ui_stage_log ' 信息' "采集样本 $n" 12:00:00 >/dev/null; done
+  result_add check_demo "中文检查" SKIP "报告详情" > "$TMP/stage"
+  DISK_CAND=(/dev/FIX); DISK_INFO=('/dev/FIX|32G|Disk|FICT|0|sata|gpt')
+  DISK_EXCLUDED=('/dev/USB|32G|Disk|the KLBurn USB stick itself')
+  config_review 0 <<< "" > "$TMP/review"
+  confirm_disk_write 2 <<< $'yes\ny' > "$TMP/disk" || exit 3
+  confirm_disk_write 2 <<< $'yes\nno' > /dev/null && exit 1
+  KLB_DISK_CJK=0
+  result_add check_demo "中文检查" PASS "报告详情" > "$TMP/serial"
+  info "Configuration review done" >> "$TMP/serial"
+  LC_ALL=C grep -n '[^ -~]' "$TMP/serial" "$TMP/localize.log" "$RAW_DIR/config-review.txt" && exit 2
+  exit 0
+)
+check "英文串口、日志、配置存档全为 ASCII，第二关拒绝不授权" 0 "$?"
+check "中文阶段屏翻译采集状态" yes "$(grep -q '采集系统、主板' "$TMP/stage-start" && echo yes)"
+check "阶段屏 36 行，滚动保留最新十二条，不输出结果详情" yes "$(python3 - "$TMP/stage" <<'PY'
+import sys
+s = open(sys.argv[1]).read()
+assert s.startswith('\033[H') and s.endswith('\033[J') and s.count('\n') == 36
+assert '01 硬件采集' in s and '04 生成报告' in s and s.count('采集样本') == 11
+assert '跳过  中文检查' in s and 'check_demo' not in s and '报告详情' not in s
+print("yes")
+PY
+)"
+check "配置屏中文标题及标记" yes "$([[ "$(<"$TMP/review")" == *存储*可测试*启动盘* ]] && echo yes)"
+check "配置存档强制英文" yes "$([[ "$(<"$TMP/localize/raw/config-review.txt")" == *STORAGE*TESTABLE* ]] && echo yes)"
+check "日志保留 ID 和自动化锚点" yes "$([[ "$(<"$TMP/localize.log")" == *'check_demo: SKIPPED'*'Configuration review:'* ]] && echo yes)"
+check "两关中文警告、清单、排除项与授权提示" yes \
+  "$([[ "$(<"$TMP/disk")" == *写入测速*序列号*已有数据*启动盘*最终警告*授权覆盖数据* && "$(<"$TMP/disk")" != *'Type y'* ]] && echo yes)"
+echo "=== 窄屏、收尾栏、预加载契约与 BMC 事件日志 ==="
+for lang in zh en; do
+  narrow="$(
+    COLS=71; ROWS=25; FBTERM_DISPLAY=1; KLBURN_LANG="$lang"; UI_ASCII=0; KLB_TUI_ASCII=0
+    RUN_DIR="$fixture"; REPORT_HTML="$fixture/report.html"
+    panel_palette 1
+    banner full; banner mem
+    select_scope <<< 1 2>&1; select_duration <<< 2 2>&1
+    verdict_banner PASS mem; verdict_banner INFO info; verdict_banner FAIL full
+    completion_details full; completion_footer full
+  )"
+  check "$lang 71 列启动、双菜单、结论和收尾均不折行" yes "$(python3 -c '
+import re, sys, unicodedata
+lines = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", sys.stdin.read()).splitlines()
+assert len(lines) > 70 and any("[c]" in line for line in lines)
+assert all(sum(1 + (unicodedata.east_asian_width(c) in ("W","F")) for c in line) <= 71 for line in lines)
+print("yes")
+' <<< "$narrow")"
+  for edition in full mem; do
+    footer="$(KLBURN_LANG="$lang"; UI_ASCII=0; KLB_TUI_ASCII=0; COLS=144; FBTERM_DISPLAY=1; panel_palette 1; completion_footer "$edition")"
+    check "$lang $edition 收尾栏去色后文本与宽度相同" \
+      "$(KLBURN_LANG="$lang"; UI_ASCII=0; KLB_TUI_ASCII=0; COLS=144; FBTERM_DISPLAY=1; panel_palette 0; completion_footer "$edition")" \
+      "$(strip_ansi <<< "$footer")"
+  done
+done
+for doc in architecture operating; do
+  check "$doc 说明开机预加载、维护终端、压测预热与 info 主动探测边界" yes \
+    "$(python3 - "$ROOT/docs/$doc.md" <<'PY'
+import sys
+s = open(sys.argv[1]).read()
+assert all(k in s for k in ('full', '开机异步预加载', '`nvidia`', 'nvidia_uvm', '持久模式',
+                             '[0]', 'nvidia-smi', '预热', 'info', 'collect_all', '跳过 GPU、网络和硬盘主动探测'))
+assert '`info` 跑基准' not in s
+print('yes')
+PY
+)"
+done
+
+# 用函数隔离所有外部操作，验证真实整行输入，绝不连接 BMC。
+sel_fixture() (
+  KLBURN_LANG=zh; UI_ASCII="$1"; KLB_TUI_ASCII="$1"
+  local scenario="$2" cleared=0
+  have() { [[ "$scenario" != missing ]]; }
+  sleep() { :; }
+  timeout() {
+    case "$*" in
+      '60 ipmitool mc info') [[ "$scenario" != absent ]] ;;
+      '60 ipmitool sel list')
+        if (( ! cleared )); then printf 'a\nb\n'; return 0; fi
+        case "$scenario" in
+          reset) echo reset ;;
+          reread_timeout) return 124 ;;
+          reread_error) echo partial; return 1 ;;
+        esac ;;
+      '120 ipmitool sel clear') cleared=1; [[ "$scenario" != refused ]] ;;
+      *) return 1 ;;
+    esac
+  }
+  if [[ "$scenario" == timeout ]]; then read_line_countdown() { return 1; }; fi
+  local rc=0
+  bmc_clear_sel <<< "$3" || rc=$?
+  printf 'rc=%s cleared=%s' "$rc" "$cleared"
+)
+sel="$(sel_fixture 0 ok yes)"
+check "中文清 SEL 提示、不可逆警告、复核结果" yes \
+  "$([[ "$sel" == *清除*事件日志*无法恢复*输入*yes*已清空*'rc=0 cleared=1' ]] && echo yes)"
+check "中文清 SEL 单字母 y 仍拒绝" yes \
+  "$([[ "$(sel_fixture 0 ok y)" == *未确认*'rc=1 cleared=0' ]] && echo yes)"
+check "清 SEL 拒绝 yes 内部空格或制表符" yes \
+  "$([[ "$(sel_fixture 0 ok 'y e s')" == *未确认*'rc=1 cleared=0' &&
+      "$(sel_fixture 1 ok $'y\tes')" == *'Not confirmed'*'rc=1 cleared=0' ]] && echo yes)"
+check "清 SEL 接受首尾空白和大小写混合的 yes" yes \
+  "$([[ "$(sel_fixture 0 ok $' \tYeS  ')" == *已清空*'rc=0 cleared=1' ]] && echo yes)"
+for scenario in reread_timeout reread_error; do
+  sel_zh="$(sel_fixture 0 "$scenario" yes)"
+  sel_en="$(sel_fixture 1 "$scenario" yes)"
+  check "清 SEL 后 $scenario 中英文提示无法复核，不误报清空" yes \
+    "$([[ "$sel_zh" == *无法确认*'rc=1 cleared=1' && "$sel_zh" != *已清空* &&
+        "$sel_en" == *'unable to verify'*'rc=1 cleared=1' && "$sel_en" != *'SEL cleared:'* ]] && echo yes)"
+done
+check "中文清 SEL 超时不执行清除" yes \
+  "$([[ "$(sel_fixture 0 timeout yes)" == *等待输入超时*'rc=1 cleared=0' ]] && echo yes)"
+check "中文清 SEL 缺工具、无 BMC、命令失败与日志重置均有说明" yes \
+  "$([[ "$(sel_fixture 0 missing yes)" == *缺少* && "$(sel_fixture 0 absent yes)" == *未检测到* &&
+       "$(sel_fixture 0 refused yes)" == *清除命令失败* && "$(sel_fixture 0 reset yes)" == *日志重置* ]] && echo yes)"
+sel="$(sel_fixture 1 ok yes)"
+check "串口清 SEL 保持原英文和 ASCII" yes \
+  "$([[ "$sel" == *'CLEAR BMC EVENT LOG (SEL)'*'Type yes to clear the SEL >'*'SEL cleared: 2 entries -> 0.'* ]] && echo yes)"
+assert_ascii "串口清 SEL" "$(strip_ansi <<< "$sel" | tr -d '\r')"
 if (( PASS < 40 )); then
   printf '  \033[31mFAIL\033[0m 只统计到 %d 条断言，明显偏少 —— 多半是 ok() 被 core.sh 顶掉了\n' "$PASS"
   FAIL=$((FAIL+1))

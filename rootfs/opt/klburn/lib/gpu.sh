@@ -382,9 +382,19 @@ gpu_detect() {
   fi
 
   # ---------- 尝试加载驱动 ----------
-  modprobe nvidia      >/dev/null 2>&1 || true
-  modprobe nvidia_uvm  >/dev/null 2>&1 || true
-  sleep 2
+  local preload="${KLBURN_GPU_PRELOAD_STATE:-/run/klburn/gpu-preload.state}" attempt
+  for (( attempt=0; attempt<8; attempt++ )); do
+    grep -qx 'STATE=loading' "$preload" 2>/dev/null || break
+    sleep 1
+  done
+  if ! grep -qx 'STATE=ready' "$preload" 2>/dev/null; then
+    timeout 30 modprobe nvidia     >/dev/null 2>&1 || true
+    timeout 15 modprobe nvidia_uvm >/dev/null 2>&1 || true
+    sleep 2
+    if have nvidia-smi; then
+      timeout 20 nvidia-smi -pm 1 >/dev/null 2>&1 || true
+    fi
+  fi
 
   # 说好了带驱动，运行时却找不到管理程序 —— 这是**我们这边环境的问题**，
   # 不是被测机器的问题，绝不能判 FAIL 说人家显卡坏了。
@@ -615,11 +625,11 @@ gpu_monitor_start() {
   map="$(gpu_field_colmap "$q")" || map=""
   dbg "gpu sampler fields: $q"
   dbg "gpu sampler colmap: $map"
-  echo "$GPU_CSV_HEADER" > "$csv"
+  printf '%s\n' "$GPU_CSV_HEADER" > "$csv" || return 1
   (
     while :; do
-      local now; now="$(date '+%H:%M:%S')"
-      gpu_query_each_card "$q" \
+      local now samples; now="$(date '+%H:%M:%S')"
+      samples="$(gpu_query_each_card "$q" \
         | while IFS= read -r line; do
             # 只压掉逗号周围的空格，不能用 tr -d ' '——那会把显卡型号里的
             # 空格也吃掉，报告图例会变成 NVIDIAGeForceRTX4090
@@ -633,16 +643,17 @@ gpu_monitor_start() {
               #    lib/ui.sh 的仪表盘正是靠"这一行凑不够列数"认出卡掉了的，
               #    补满之后屏幕上会一直挂着掉线前那一刻的温度和功耗，
               #    而且没有任何提示（1.8.0 现场就是这样）。
-              #    原样留档 —— 时间戳还在，事后照样查得出是哪一刻掉的。
-              if (NF < 2 || $1 !~ /^[0-9]+$/) { print t "," $0; next }
+              #    截断的 CSV 行也原样留档，保留掉线时刻。
+              if (NF < 2 || NF < m || $1 !~ /^[0-9]+$/) { print t "," $0; next }
               for (i = 1; i <= n; i++) o[i] = ""
               o[1] = t
-              for (i = 1; i <= m && i <= NF; i++) o[mc[i]] = $i
+              for (i = 1; i <= m; i++) o[mc[i]] = $i
               s = o[1]
               for (i = 2; i <= n; i++) s = s OFS o[i]
               print s
-            }' \
-        >> "$csv"
+            }')" || true
+      # The monitor owns the append. Query subprocesses cannot write after it stops.
+      [[ -z "$samples" ]] || printf '%s\n' "$samples" >> "$csv"
       sleep 5
     done
   ) &
@@ -719,13 +730,22 @@ gpu_stress() {
     return 0
   fi
 
+  gpu_monitor_start || true
   gpu_burn_probe_tc
+  gpu_monitor_stop
+  cp -f "$RUN_DIR/gpu_metrics.csv" "$STRESS_LOG_DIR/gpu-metrics-probe.csv" 2>/dev/null || true
 
   local mode="默认（FP32/FP64）"
   (( GPU_BURN_TC == 1 )) && mode="张量核（-tc）"
   info "[GPU] gpu_burn on $GPU_USABLE GPU(s) [$mode], sampling every 5s, $(fmt_dur "$secs")"
-  gpu_monitor_start
 
+  # Restart with a fresh CSV shared by the burn-in statistics and the report.
+  local csv="$RUN_DIR/gpu_metrics.csv" monitor_ok=1
+  if ! gpu_monitor_start; then
+    monitor_ok=0
+    csv=/dev/null
+    rm -f "$RUN_DIR/gpu_metrics.csv" 2>/dev/null || true
+  fi
   # 数组在 `set -u` 下空展开是个老坑，这里干脆写成两条，读起来也更直白。
   if (( GPU_BURN_TC == 1 )); then
     ( cd "$KLB_TOOLS" && ./gpu_burn -tc "$secs" ) \
@@ -741,7 +761,6 @@ gpu_stress() {
   gpu_monitor_stop
 
   # 逐卡统计峰值
-  local csv="$RUN_DIR/gpu_metrics.csv"
   local idx tmax pmax
   local overheat=0 hot=0
   local clk_min clk_avg fan_max tl_min pow_avg slow_act slow_n
@@ -872,6 +891,10 @@ gpu_stress() {
   elif (( final_rc != 0 || usable_now < GPU_USABLE )); then
     result_add "stress_gpu" "GPU 压力测试" "$ST_SKIP" \
       "测试结束时显卡查询未完整返回，未能核实全部设备。本项不影响整机结论。" "raw/gpu-smi-final-bdfs.txt"
+  elif (( monitor_ok == 0 )); then
+    result_add "stress_gpu" "GPU 压力测试" "$ST_SKIP" \
+      "计算校验未发现错误，但正式压测期间显卡采样未能启动，未取得满载温度与状态读数，本项未完成核实。此项不影响整机结论；$detail" \
+      "raw/stress/gpu-burn.log"
   else
     result_add "stress_gpu" "GPU 压力测试" "$ST_PASS" "无计算错误，温度正常；$detail" "raw/stress/gpu-burn.log"
   fi

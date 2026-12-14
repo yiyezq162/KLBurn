@@ -138,12 +138,11 @@ WARN 不拉低结论但要在抬头单独列出来 —— 少一条内存、少�
 STEP 1   定位报告存储位置        mount_data_partition()      四层回退，见 §8
          └─ 找不到就黄色大框警告，报告落 /tmp，流程继续
 
-NETWORK  联网校时（best-effort）  try_sync_clock_via_network()
-         └─ 必须在算 RUN_STAMP 之前：目录名和时间戳一旦写死就晚了
-
 SCOPE    select_scope()           60 秒倒计时，默认全量（KLB_SCOPE）
          └─ **必须排在建立 RUN_DIR 之前**：范围要进目录名（_Full/_CPU/…），
             目录一旦建好就没法回头改了
+
+NETWORK  除 info 外尝试联网校时，排在生成 RUN_STAMP 之前
 
          建立 RUN_DIR / RAW_DIR，早期日志并入 klburn.log
          时钟早于介质构建时间时使用 undated_<UUID>；Portal 按 client_run_id 标识轮次
@@ -152,8 +151,8 @@ SCOPE    select_scope()           60 秒倒计时，默认全量（KLB_SCOPE）
          select_duration()        30 秒倒计时，默认 STANDARD
          └─ 「仅导出报告」那一档跳过它（一个部件都不压，没有时长可选）
 
-PHASE 1  硬件采集                collect_all()
-         collect_system → check_memory_capacity → check_pcie_link
+PHASE 1  硬件采集                collect_all()，主动探测按范围执行（见 §6）
+         collect_system → check_memory_capacity
          → collect_sensors → collect_smart pre
          → net_link_up_all → collect_nic → check_nic_speed → net_test
          → collect_ipmi → collect_raid → check_psu → gpu_detect
@@ -339,14 +338,14 @@ rootfs/opt/klburn/
 | 判定组 | 包含哪些 id | full | cpu | mem | gpu | disk | info |
 |---|---|:-:|:-:|:-:|:-:|:-:|:-:|
 | `inventory` | `collect_*` 全部 | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| `platform` | `check_mem_cap` `check_pcie_link` `check_psu` `check_virtual_dev` `check_bios_profile` `check_sn_consistency` `verify_dmesg_boot` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `platform` | `check_mem_cap` `check_psu` `check_virtual_dev` `check_bios_profile` `check_sn_consistency` `verify_dmesg_boot` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `conform` | `check_dimm_uniform` `check_nic_uniform` `check_disk_uniform` `check_gpu_uniform` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| `nic` | `check_nic_selftest` `check_nic_speed` `test_nic` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| `gpu_health` | `check_gpu_ecc` `check_gpu_remap` | ✓ | — | — | ✓ | — | ✓ |
-| `bench_cpu` | `bench_cpu_flops` | ✓ | ✓ | — | — | — | ✓ |
-| `bench_mem` | `bench_mem_bw` | ✓ | — | ✓ | — | — | ✓ |
-| `bench_gpu` | `bench_gpu_bw_*` `bench_gpu_p2p` | ✓ | — | — | ✓ | — | ✓ |
-| `bench_disk` | `bench_disk_bw`（**只读，不写盘**） | ✓ | — | — | — | ✓ | ✓ |
+| `nic` | `check_nic_selftest` `check_nic_speed` `test_nic` | ✓ | ✓ | ✓ | ✓ | ✓ | — |
+| `gpu_health` | `check_gpu_ecc` `check_gpu_remap` | ✓ | — | — | ✓ | — | — |
+| `bench_cpu` | `bench_cpu_flops` | ✓ | ✓ | — | — | — | — |
+| `bench_mem` | `bench_mem_bw` | ✓ | — | ✓ | — | — | — |
+| `bench_gpu` | `bench_gpu_bw_*` `bench_gpu_p2p` | ✓ | — | — | ✓ | — | — |
+| `bench_disk` | `bench_disk_bw`（仅双确认后） | — | — | — | — | ✓ | — |
 | `validate_cpu` | `validate_cpu_sdc` | ✓ | ✓ | — | — | — | — |
 | `validate_gpu` | `validate_gpu_diag` | ✓ | — | — | ✓ | — | — |
 | `stress_cpu` | `stress_cpu` | ✓ | ✓ | — | — | — | — |
@@ -358,13 +357,11 @@ rootfs/opt/klburn/
 | `verify_disk` | `verify_smart` `verify_disk_temp` `verify_disk_selftest` | ✓ | — | — | — | ✓ | — |
 | `verify_common` | `verify_dmesg` `verify_sel` `verify_aer` | ✓ | ✓ | ✓ | ✓ | ✓ | — |
 | `sensors_state` | `verify_bmc_sensors` | ✓ | — | — | — | — | — |
-| `pcie_link` | `check_pcie_link` | ✓ | — | — | ✓ | — | ✓ |
+| `pcie_link` | `check_pcie_link` | ✓ | — | — | ✓ | — | — |
 
 几条容易改错的：
 
-- **前四组（采集 / 平台核对 / 一致性核对 / 网卡）在所有范围下都跑。**
-  它们合起来几十秒，回答的是"这台机器装了什么、装得对不对" ——
-  那是任何一份报告的底座，也正是「仅导出报告」这一档要的东西。
+- 所有范围都采集基本清单并核对配置。`info` 读取网卡信息，跳过主动网卡自检和网络测试。
 - **`verify_common` 在任何跑了压测的范围里都跑。**它查的是"这一轮机器整体有没有
   报错"，和压了哪个部件无关：只压了 CPU 的那一轮里 PCIe 报了 AER、BMC 记了
   电源掉电，照样是这台机器的毛病。
@@ -379,15 +376,12 @@ rootfs/opt/klburn/
   > 而客户读到的是"这台机器有两个问题"。
   >
   > **检出能力没丢**：风扇真停转、电源真掉电，BMC 会记一条 SEL 事件，
-  > 而「BMC 事件日志复查」（`verify_sel`）在每一个范围里都跑。
+  > 而「BMC 事件日志复查」（`verify_sel`）在所有压测范围里都跑。
   > 去掉的是"再用绝对状态复述一遍"，不是唯一那条检出路径。
   >
-  > `pcie_link` 留着 `gpu` 和 `info` 是因为那两档都会真的把显卡跑起来
-  > （压测 / 显卡带宽基准），链路读数是加载态的；另外三档没有任何项目
-  > 会让扩展卡动起来，读到的只能是空闲速率。
+  > 只有 `full`、`gpu` 有显卡加载阶段，因此仅这两档做 `pcie_link` 判定。
 - **`verify_ecc` 在 `cpu` 范围也跑** —— CPU 满载会把内存也带起来。
-- **`info` 跑基准、不跑压测也不跑专项验证。**基准每项几十秒，而且一个字节都不
-  往盘上写；跳过的是那个"要单独占一段时间"的老化阶段。
+- **`info` 跳过性能基准、专项验证和老化压测。** 开机驱动预加载与本轮采集的边界见 §13。
 - **认不出来的组名一律跑。**新加判定忘了登记的后果应该是"多跑一项"，
   不是"那条结论从报告里静悄悄消失"—— 后者没有任何人会发现。
 
@@ -1224,9 +1218,8 @@ check_fans() {
     `tests/test-screen-render.sh` 逐行扫渲染输出，一个字节都不放过。
 
 16. **面板每一行都必须正好等于面板宽度。** 多一列就折行，折行之后整屏重绘的
-    行数就对不上，画出来是滚动的碎片。宽度跟着 `tput cols` 走但夹在 80~120 之间
-    （下限是串口/BMC 的 80 列，上限是"再宽一行扫不过来"）。
-    列宽靠 `printf '%-*.*s'` 同时补齐和截断，不许只补不截。
+    行数就对不上，画出来是滚动的碎片。普通终端沿用 80～120 列，
+    fbterm 使用实际列宽，达到 100 列时保留两列余量。纯文本按显示宽度补齐或截断，再加颜色。
 
 17. **整屏一帧的行数也不许超过屏幕高度。** 上一条管宽，这条管高，后果是同一个：
     超一行就滚屏，滚完之后 `ESC[H` 回的"绝对原点"和面板第一行不再是同一行，
@@ -2122,8 +2115,41 @@ Rufus 的 DD 模式就是把 ISO 原样写进 U 盘再在剩余空间建 exFAT �
 
 ## 十三、现场界面是怎么画出来的
 
-`lib/ui.sh` 一个文件，六块整屏页面：配置核对、压测仪表盘、硬盘视角、
-破坏性写确认、时长菜单、最终结论。
+`lib/ui.sh` 负责范围和时长菜单、硬件阶段屏、装机核对、压测与硬盘仪表盘、
+破坏性写入确认和收尾页。`lib/core.sh` 在两个 fbterm 启动入口读取
+`/sys/class/graphics/fb0/virtual_size`，测试可用 `KLB_FB_SIZE` 指定宽高。
+
+| 横向像素 | 字号 | 单格宽 × 高（像素） |
+|---|---|---|
+| ≤ 1024 或读取失败 | 15 | 9 × 18 |
+| 1025～1600 | 18 | 11 × 22 |
+| 1601～2048 | 22 | 13 × 26 |
+| > 2048 | 28 | 17 × 34 |
+
+fbterm 预留一行给光标，宽屏另留两列。16 色中第 4 槽为深蓝灰（#1C3047），仅用作
+顶栏、底栏和菜单选中行的底色。故障红底单独保留。普通终端不发送私有调色序列。
+菜单的默认键和当前高亮分开维护。方向键重画已缓存的菜单，回车确认高亮项，数字直接选择。
+倒计时到期返回原默认值，进入维护终端再退出会重新计时。
+
+### 中文阶段屏与英文日志
+
+`ui_stage_begin` 启动中文 fbterm 阶段屏。采集与基准验证共用第一步，压测、复查、报告
+依次占其余三步。内存专用盘沿用自动流程。前台进程通过 `ui_stage_log` 保留最近 8～12 行，
+子进程照常写日志。进入交互页、独立压测仪表盘和收尾页前由 `ui_stage_end` 交还屏幕。
+`ui_log_t` 只翻译屏幕文字，判定行在中文屏显示检查名，运行日志保留英文原文和结果 ID。
+串口及 `raw/config-review.txt` 使用英文 ASCII。维护终端只读 `/run/klburn/gpu-preload.state`，
+不执行文件内容，也不据此修改判定。
+
+带 NVIDIA 驱动的 `full` 版检测到 NVIDIA 显卡时，开机异步预加载 `nvidia` 和 `nvidia_uvm`，
+并尝试开启持久模式。驱动就绪后，`[0]` 维护终端可立即运行 `nvidia-smi`，压测也可复用已预热的驱动。
+这项启动服务独立于范围选择。`info` 在 `collect_all` 中仍跳过 GPU、网络和硬盘主动探测，
+仅采集 PCI 清单、网卡信息、硬盘身份和被动 SMART 等信息。
+
+压测仪表盘先计算数据区高度，再分配事件行和留白。高屏最多显示 6～8 条事件，
+以事件 `time` 为准，缺失显示 `--:--:--`。显卡表优先保留 PCI 地址、型号和状态。
+`driver=lost` 单列掉卡数并标红。链路速率低于已知上限、宽度与明确上报的最大宽度相同，且功耗不超过 50 W、温度不超过 55°C 时，
+界面可提示「节能」。此提示不参与 PCIe 判定。缺少已校验字节数时，正在压测的内存显示
+「压测中」，收到 `stress_mem` 终态后显示该结果。AER、SEL、BERT 缺读数时显示「待复查」，已有异常优先显示。
 
 **它比看上去要讲究，因为它跑在一个我们完全控制不了的显示环境里** ——
 现场多半是通过 BMC 的 KVM 或串口看的，字体、字符集、行列数都不由我们决定，
@@ -2168,7 +2194,7 @@ Rufus 的 DD 模式就是把 ISO 原样写进 U 盘再在剩余空间建 exFAT �
 
 ### 大字标题：`brand_bar` / `brand_rows` / `brand_fit`
 
-每块整屏页面开头都是同一套 ASCII 大字（`_BRAND_ART`，绿色加粗），
+fbterm 使用单行冷青标题。普通终端空间足够时可用 ASCII 大字（`_BRAND_ART`），
 下面跟一行"说明 + 版本号"，右侧写当前是哪一页。
 开机 `banner()` 和这几页**共用同一个数组** —— 以前 banner 里是内嵌 heredoc，
 两处各画各的，改一处另一处就对不上；测试里钉了这一条。
@@ -2185,9 +2211,9 @@ Rufus 的 DD 模式就是把 ISO 原样写进 U 盘再在剩余空间建 exFAT �
 **先牺牲装饰，不牺牲数据。** 仪表盘是**每帧**重新判的 —— 热插一块盘、
 多认出一颗 CPU，行数是会变的。变异 `brand-nofit` 守着这条。
 
-> 破坏性写确认、时长菜单、最终结论这三屏是**滚动**的、不做原地重绘，
-> 它们不调 `brand_fit`，会沿用上一屏留下的 `BRAND_COMPACT`。
-> 滚动屏不会因此错位（最多少画几行装饰），所以没为它单独处理。
+> 破坏性写确认、范围与时长菜单、最终结论固定使用单行标题。
+> 两次写盘确认各自重画一屏，均按整行读取。按 `ROWS` 为警告、提示和回车预留空间，
+> 超出时用 `v` 查看完整清单。分页沿用当前确认的截止时间，查看按键不参与授权。
 
 ### 刷新：回绝对原点，不清屏，也不往回挪
 
@@ -2202,7 +2228,7 @@ ESC[J          抹掉下面上一帧更高时残留的部分（screen_end）
 - **不用 `ESC[A`**（往回挪 N 行）：别人写一行就永久错位，看着像卡死（§11-14）
 - **不用 `ESC[2J`**（先清空再画）：清空和画完之间有空窗，人眼看到的是**每 2 秒闪一下**，
   e2e 截图逮到过一张只画了两行的
-- **每行必须 `ESC[K`**：面板只有 80~120 列，而上一屏（开机日志）可能是 160 列的，
+- **每行必须 `ESC[K`**：普通终端的面板只有 80~120 列，而上一屏（开机日志）可能是 160 列的，
   原地覆盖盖不住右边那截，e2e 截图里看得清清楚楚
 
 full 和 mem 的内核参数包含 `quiet loglevel=1 systemd.show_status=false`，

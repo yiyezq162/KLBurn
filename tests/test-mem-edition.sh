@@ -787,6 +787,14 @@ for fn in mem_collect check_memory_capacity check_dimm_uniform check_dimm_serial
         "$(grep -qE "(^|[[:space:](])${fn}([[:space:]]|$|\")" "$MT" && echo yes || echo no)"
 done
 
+check "内存版按采集、压测、复查、报告顺序刷新阶段屏" "1234" \
+  "$(awk '$1=="ui_stage_begin"{printf "%s",$2}' "$MT")"
+check "收尾前退出阶段屏" yes \
+  "$(awk '/^ui_stage_end$/{n=NR} /^completion_frame=/{print (n && n<NR ? "yes" : "no")}' "$MT")"
+check "内存专用版中文进度保留时间、容量和 ECC 计数" yes \
+  "$(source "$LIB/i18n.sh"; KLBURN_LANG=zh; KLB_DISK_CJK=1
+    s="$(ui_log_t '  [MEM] 00:00:10 / 00:02:30   used 900/1024 MB   ECC CE=0 UE=1')"
+    [[ "$s" == *内存压测*00:00:10*已用*900/1024*UE=1* ]] && echo yes)"
 # 现场不许弹任何菜单：这张盘的定位就是"开机自己跑完"
 for fn in select_scope select_duration confirm_disk_write config_review; do
   check "开机不问：不调用 $fn" "0" \
@@ -843,6 +851,40 @@ check "build-iso 把版本钉进 chroot 用的那份配置" "yes" \
       "$(grep -q 'KLBURN_EDITION="\${KLBURN_EDITION}"' "$ROOT/build/build-iso.sh" && echo yes || echo no)"
 check "memtest.sh 有可执行位设置" "yes" \
       "$(grep -q 'chmod 0755 /opt/klburn/memtest.sh' "$CS" && echo yes || echo no)"
+
+preload="$TMP/gpu-preload"
+preload_root="$preload/root"
+preload_unit="$ROOT/rootfs/etc/systemd/system/klburn-gpu-preload.service"
+preload_script="$ROOT/rootfs/opt/klburn/lib/gpu-preload.sh"
+unit="$preload_root/etc/systemd/system/klburn-gpu-preload.service"
+wants="$preload_root/etc/systemd/system/multi-user.target.wants/klburn-gpu-preload.service"
+script="$preload_root/opt/klburn/lib/gpu-preload.sh"
+mkdir -p "${wants%/*}" "${script%/*}"
+awk '/^# -+ NVIDIA 后台预加载/{run=1; next}
+     /^# 构建期常量写进配置文件/{run=0} run' "$CS" > "$preload/chroot-block"
+sed -e "s|/etc/systemd/|$preload_root/etc/systemd/|g" \
+    -e "s|/opt/klburn/|$preload_root/opt/klburn/|g" \
+    "$preload/chroot-block" > "$preload/chroot-fixture"
+for edition in mem full; do
+  cp "$preload_unit" "$unit"
+  cp "$preload_script" "$script"
+  ln -s ../klburn-gpu-preload.service "$wants"
+  include=1
+  [[ "$edition" == mem ]] || include=0
+  check "$edition 构建排除预加载 unit、wants 链接及脚本" "yes" \
+        "$(KLBURN_EDITION="$edition" INCLUDE_NVIDIA="$include" bash -e "$preload/chroot-fixture" &&
+          [[ ! -e "$unit" && ! -L "$wants" && ! -e "$script" ]] && echo yes)"
+done
+cp "$preload_unit" "$unit"
+cp "$preload_script" "$script"
+chmod 0644 "$script"
+check "full 带驱动时将 NVIDIA 预加载设为可执行并启用" "yes" \
+      "$(systemctl() {
+          [[ "$*" == "enable klburn-gpu-preload.service" ]] &&
+            ln -s ../klburn-gpu-preload.service "$wants"
+        }
+        KLBURN_EDITION=full INCLUDE_NVIDIA=1 source "$preload/chroot-fixture" &&
+          [[ -x "$script" && -L "$wants" ]] && echo yes)"
 
 # ================================================================
 echo

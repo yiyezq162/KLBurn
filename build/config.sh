@@ -11,7 +11,7 @@
 # ⚠️ 改完脚本要「先 bump 再构建」。0.3.0 就栽过一次：ISO 构建完之后又改了
 # core.sh/collect.sh 却没动版本号，于是现场那根盘自称 0.3.0、跑的却是修复前的
 # 代码（lshw 卡满 90s、屏幕上冒 Killed），对着仓库怎么看都对不上。
-KLBURN_VERSION="2.0.1"
+KLBURN_VERSION="2.1.0"
 
 # ================================================================
 # 版本（edition）：这张盘是整机全测盘，还是内存专用盘
@@ -116,7 +116,7 @@ elif [[ -n "${SUDO_USER:-}" ]] \
      && [[ -n "$SUDO_HOME" ]]; then
   WORK_DIR="$SUDO_HOME/klburn-build"
 else
-  WORK_DIR="$HOME/klburn-build"
+  WORK_DIR="${HOME:-/root}/klburn-build"
 fi
 
 # ---------- apt 镜像（构建期用，影响装包速度）----------

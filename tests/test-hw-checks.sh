@@ -4830,6 +4830,155 @@ check "探不通时必须退回默认模式（两条命令行都要在）" "yes"
 check "探测不能只看退出码，还要求日志里真有逐卡结论行" "yes" \
       "$(declare -f gpu_burn_probe_tc | grep -q 'OK|FAULTY' && echo yes || echo no)"
 
+gpu_monitor_truncated_fixture() (
+  RUN_DIR="$TMP/gpu-monitor-truncated"
+  mkdir -p "$RUN_DIR"
+  gpu_query_fields() { printf '%s' "$GPU_Q_BASE"; }
+  gpu_query_each_card() { printf '%s\n' '0,GPU' '1,Test GPU,65,250,2200,90,2048'; }
+  sleep() { exit 0; }
+  dbg() { :; }
+  gpu_monitor_start && wait "$GPU_MONITOR_PID" || exit 1
+  awk -F, 'NR == 2 && NF == 3 && $2 == 0 && $3 == "GPU" {short=1}
+           NR == 3 && NF == 20 && $2 == 1 && $4 == 65 {full=1}
+           END {if (short && full && NR == 3) print "yes"}' "$RUN_DIR/gpu_metrics.csv"
+)
+check "采样器原样保留 0,GPU 截断行，完整读数仍按表头映射" \
+      "yes" "$(gpu_monitor_truncated_fixture)"
+
+gpu_stress_window_fixture() (
+  local fixture_mode="$1" burn_result="${2:-OK}"
+  local fixture="$TMP/gpu-stress-window-$fixture_mode-$burn_result"
+  RUN_DIR="$fixture/run"; RAW_DIR="$RUN_DIR/raw"; STRESS_LOG_DIR="$RAW_DIR/stress"
+  KLB_TOOLS="$fixture/tools"; GPU_USABLE=1; GPU_TEMP_FROM_CARD=0
+  ST_PASS=PASS; ST_SKIP=SKIP; ST_WARN=WARN; ST_FAIL=FAIL
+  local sample="15:23:10,0,Test GPU,65,250,2200,,,45,,00000000:42:00.0,,,,,,,,,"
+  local probe="15:23:05,0,Test GPU,99,700,999,,,90,,00000000:42:00.0,,,,,,,,,"
+  local metrics="$RUN_DIR/gpu_metrics.csv" status="" stress_detail="" peak="" recorded_faulty=""
+  local monitor_starts=0
+  mkdir -p "$KLB_TOOLS" "$STRESS_LOG_DIR"
+  printf '0000:42:00.0\n' > "$RAW_DIR/gpu-smi-bdfs.txt"
+  cat > "$KLB_TOOLS/gpu_burn" <<'EOF'
+#!/usr/bin/env bash
+printf 'burn\n' >> "$MOCK_GPU_TRACE"
+if [[ -e "$MOCK_GPU_CSV" ]]; then
+  printf '%s\n' "$MOCK_FORMAL_CSV" >> "$MOCK_GPU_CSV"
+fi
+printf 'errors: 0 temps: 65 C\nGPU 0: %s\n' "$MOCK_BURN_RESULT"
+EOF
+  chmod 0755 "$KLB_TOOLS/gpu_burn"
+  export MOCK_GPU_CSV="$metrics" MOCK_FORMAL_CSV="$sample"
+  export MOCK_GPU_TRACE="$fixture/trace" MOCK_BURN_RESULT="$burn_result"
+  gpu_monitor_start() {
+    printf 'start\n' >> "$MOCK_GPU_TRACE"
+    (( monitor_starts += 1 ))
+    if [[ "$fixture_mode" == monitor-fails ]] && (( monitor_starts == 2 )); then
+      return 1
+    fi
+    printf '%s\n' "$GPU_CSV_HEADER" > "$metrics"
+  }
+  gpu_burn_probe_tc() {
+    printf 'probe\n' >> "$MOCK_GPU_TRACE"
+    printf '%s\n' "$probe" >> "$metrics"
+    GPU_BURN_TC=0
+  }
+  gpu_monitor_stop() { printf 'stop\n' >> "$MOCK_GPU_TRACE"; }
+  cp() {
+    printf 'archive\n' >> "$MOCK_GPU_TRACE"
+    [[ "$fixture_mode" != archive-fails ]] && command cp "$@"
+  }
+  gpu_smi_bdfs() { cat "$RAW_DIR/gpu-smi-bdfs.txt"; }
+  info() { :; }
+  fmt_dur() { printf '%ss' "$1"; }
+  oom_killed() { return 1; }
+  result_add() {
+    if [[ "$1" == stress_gpu ]]; then
+      status="$3"
+      stress_detail="$4"
+    fi
+  }
+  metric_add() {
+    case "$1:$2" in
+      gpu0:峰值温度) peak="$3" ;;
+      gpu:FAULTY卡数) recorded_faulty="$3" ;;
+    esac
+  }
+  gpu_stress 30 || exit 1
+  printf '%s\n' start probe stop archive start burn stop > "$fixture/expected-trace"
+  printf '%s\n' "$GPU_CSV_HEADER" "$sample" > "$fixture/expected-formal"
+  if [[ "$fixture_mode" == archive-fails ]]; then
+    [[ ! -e "$STRESS_LOG_DIR/gpu-metrics-probe.csv" ]] || exit 1
+  else
+    printf '%s\n' "$GPU_CSV_HEADER" "$probe" > "$fixture/expected-probe"
+    cmp "$fixture/expected-probe" "$STRESS_LOG_DIR/gpu-metrics-probe.csv" || exit 1
+  fi
+  cmp "$fixture/expected-trace" "$MOCK_GPU_TRACE" || exit 1
+  if [[ "$fixture_mode" == monitor-fails ]]; then
+    [[ ! -e "$metrics" && ! -L "$metrics" && "$stress_detail" != *温度正常* ]] || exit 1
+    if [[ "$burn_result" == OK ]]; then
+      [[ "$stress_detail" == *未取得满载温度与状态读数* ]] || exit 1
+    fi
+  else
+    cmp "$fixture/expected-formal" "$metrics" || exit 1
+  fi
+  printf '%s %s %s' "$status" "${peak:--}" "$recorded_faulty"
+)
+check "探测采样先停止再归档和重启，正式 CSV 排除 99°C 探测样本" \
+      "PASS 65 0" "$(gpu_stress_window_fixture probe)"
+check "探测归档失败仍解析正式压测 FAULTY 并判 FAIL" \
+      "FAIL 65 1" "$(gpu_stress_window_fixture archive-fails FAULTY)"
+check "正式采样启动失败且计算无错误，判 SKIP 并清除探测 CSV" \
+      "SKIP - 0" "$(gpu_stress_window_fixture monitor-fails)"
+check "正式采样启动失败且出现 FAULTY，仍判 FAIL 并清除探测 CSV" \
+      "FAIL - 1" "$(gpu_stress_window_fixture monitor-fails FAULTY)"
+
+preload="$TMP/preload"
+mkdir -p "$preload/bin" "$preload/sys/bus/pci/devices/0000:01:00.0"
+cat > "$preload/bin/timeout" <<'EOF'
+#!/usr/bin/env bash
+grep -qx STATE=loading "$KLBURN_GPU_PRELOAD_STATE" || exit 90
+case "$*" in
+  "30 modprobe nvidia"|"15 modprobe nvidia_uvm") exit 0 ;;
+  "20 nvidia-smi -pm 1") exit "${MOCK_PM_RC:-0}" ;;
+  "15 nvidia-smi -L")
+    printf 'GPU 0: NVIDIA Fake GPU\n  MIG 1g Device 0: (UUID: MIG-fake)\n'
+    exit "${MOCK_LIST_RC:-0}"
+    ;;
+  *) exit 91 ;;
+esac
+EOF
+cat > "$preload/bin/nvidia-smi" <<'EOF'
+#!/usr/bin/env bash
+exit 99
+EOF
+chmod 0755 "$preload/bin/timeout" "$preload/bin/nvidia-smi"
+preload_run() {
+  PATH="$preload/bin:$PATH" KLBURN_CONF="$preload/conf" KLBURN_SYSFS="$preload/sys" \
+    KLBURN_GPU_PRELOAD_STATE="$preload/run/state" "$LIB/gpu-preload.sh" &&
+    cat "$preload/run/state"
+}
+printf 'KLBURN_EDITION=mem\nINCLUDE_NVIDIA=1\n' > "$preload/conf"
+check "mem 预加载禁用" $'STATE=disabled\nCARDS=0\nUSABLE=0\nPM=0\nDETAIL=disabled' "$(preload_run)"
+printf 'KLBURN_EDITION=full\nINCLUDE_NVIDIA=0\n' > "$preload/conf"
+check "full 无驱动时预加载禁用" $'STATE=disabled\nCARDS=0\nUSABLE=0\nPM=0\nDETAIL=disabled' "$(preload_run)"
+printf 'KLBURN_EDITION=full\nINCLUDE_NVIDIA=1\n' > "$preload/conf"
+preload_dev="$preload/sys/bus/pci/devices/0000:01:00.0"
+printf '0x10de\n' > "$preload_dev/vendor"
+printf '0x040300\n' > "$preload_dev/class"
+check "NVIDIA 音频函数不算 GPU" $'STATE=no_gpu\nCARDS=0\nUSABLE=0\nPM=0\nDETAIL=no_nvidia_pci' "$(preload_run)"
+printf '0x030000\n' > "$preload_dev/class"
+check "GPU 预加载先写 loading，统计物理卡并启用持久模式" \
+      $'STATE=ready\nCARDS=1\nUSABLE=1\nPM=1\nDETAIL=ready' "$(preload_run)"
+check "GPU 拒绝持久模式仍可就绪" \
+      $'STATE=ready\nCARDS=1\nUSABLE=1\nPM=0\nDETAIL=ready' "$(MOCK_PM_RC=1 preload_run)"
+check "GPU 列表查询失败时丢弃部分输出" \
+      $'STATE=failed\nCARDS=1\nUSABLE=0\nPM=1\nDETAIL=nvidia_smi_failed' "$(MOCK_LIST_RC=124 preload_run)"
+
+preload_unit="$LIB/../../../etc/systemd/system/klburn-gpu-preload.service"
+check "预加载与测试菜单无显式排序依赖" "yes" \
+      "$(grep -qx 'After=systemd-udev-settle.service local-fs.target' "$preload_unit" &&
+        grep -qx 'WantedBy=multi-user.target' "$preload_unit" &&
+        ! grep -q 'klburn\.service' "$preload_unit" && echo yes)"
+
 check "三个采样点里两次在降频" "2 3" "$(gpu_slowdown_samples "$TMP/slow.csv" 0)"
 cat > "$TMP/temp-summary.csv" <<'EOF'
 time,index,name,temp_c

@@ -403,6 +403,7 @@ disk_confirm_console() {
   fi
   # 独立 HOME 不读取现场用户的 fbterm 配置/输入法，不改变全局 locale 或字体。
   # 总超时是两道原有倒计时外加启动余量，异常退出不能留下无人值守的终端。
+  fbterm_configure
   KLBURN_FBTERM_VT="$(tty)" HOME="$session" LC_ALL=C.UTF-8 timeout --foreground --kill-after=5s "$(( timeout + 75 ))" \
     "${KLB_FBTERM_CMD[@]}" /bin/bash /opt/klburn/disk-confirm-console.sh "$session" "$timeout" \
     <> /proc/self/fd/0 || terminal_rc=$?
@@ -424,13 +425,110 @@ disk_confirm_console() {
   return "$rc"
 }
 
-# 中文只在我们启动的中文终端中输出，裸 VT/串口保留完整英文安全信息。
-disk_warning_zh() {
-  [[ "${KLB_DISK_CJK:-0}" != 1 ]] || printf '  %s\n' "$1"
-  return 0
+# 每条记录只占一行，盘名、序列号优先于型号。先按显示列宽排版，再由外层着色。
+_disk_table() {
+  python3 - "$1" "$2" "${#DISK_INFO[@]}" 3< <(printf '%s\n' "${DISK_INFO[@]}" "${DISK_EXCLUDED[@]}") <<'PY'
+import os, sys, unicodedata
+width, zh, count = map(int, sys.argv[1:])
+width -= 3  # left rail and indentation
+
+def fit(value, limit):
+    text = ""
+    for ch in value:
+        if not ch.isprintable() or (not zh and not ch.isascii()):
+            continue
+        size = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+        if size > limit:
+            break
+        limit -= size
+        text += ch
+    return text + " " * limit
+
+lines = [s.rstrip("\n").split("|") for s in os.fdopen(3)]
+device = min(max(14, max(len(row[0]) for row in lines)), 20)
+serial = min(20, width - device - 30)
+model = min(26, width - device - serial - 25)
+sizes = [device, 7, model, serial, width - device - serial - model - 11]
+
+def row(style, values):
+    print(style + " ".join(fit(v, n) for v, n in zip(values, sizes)).rstrip())
+
+row("H", ("设备", "容量", "型号", "序列号", "分区表") if zh else
+         ("DEVICE", "SIZE", "MODEL", "SERIAL", "PARTITION"))
+for path, size, name, sn, _, _, pt in lines[:count]:
+    blank = pt in ("none", "-")
+    if blank:
+        flag = "无分区表" if zh else "none"
+    else:
+        flag = (pt + " 已有数据") if zh else (pt + " HAS DATA")
+    row("B" if blank else "D", (path, size, name, sn, flag))
+
+reasons = {
+    "loopback device": "回环设备", "RAM disk": "内存盘", "optical drive": "光驱",
+    "floppy drive": "软驱", "device-mapper device": "映射设备", "software RAID device": "软件阵列",
+    "the KLBurn USB stick itself": "KLBurn 启动盘", "removable device (USB)": "可移动设备",
+    "has a mounted partition": "存在已挂载分区", "zero capacity": "容量为零",
+}
+for path, size, _, why in lines[count:]:
+    reason = reasons.get(why, why) if zh else why
+    label = "已排除" if zh else "EXCLUDED"
+    print("E" + fit(f"{label}  {path}  {size}  {reason}", width).rstrip())
+PY
+}
+
+# 两关共用已排版的清单。预留提示行、回车换行与确认结果行，超高时再给摘要留一行。
+_disk_frame() {
+  local head_breaks="${disk_head//[!$'\n']/}" foot_breaks="${disk_foot//[!$'\n']/}"
+  local limit=$(( ${ROWS:-25} - ${#head_breaks} - ${#foot_breaks} - 5 ))
+  local total="${#disk_rows[@]}" hidden=0
+  (( limit > 0 )) || return 1
+  viewer=""
+  if (( total > limit )); then
+    limit=$((limit - 1))
+    hidden=$((total - limit))
+    viewer=_disk_view
+  fi
+  [[ ! -t 1 ]] || { screen_home; screen_end; }
+  printf '%s\n' "$disk_head"
+  if (( limit )); then printf '%s\n' "${disk_rows[@]:0:limit}"; fi
+  if (( hidden )); then
+    if (( zh )); then
+      printf '  ... 另有 %d 块盘，按 [v] 分页查看全部列表\n' "$hidden"
+    else
+      printf '  ... %d more disks. Press [v] to view all pages.\n' "$hidden"
+    fi
+  fi
+  printf '%s\n' "$disk_foot"
+}
+
+_disk_view() {
+  local deadline="$1" remaining key pos page_size=$(( ${ROWS:-25} - 5 ))
+  local total="${#disk_rows[@]}"
+  for ((pos=0; pos<total; pos+=page_size)); do
+    remaining=$((deadline - $(date +%s)))
+    (( remaining > 0 )) || return 1
+    if [[ -t 1 ]]; then screen_home; screen_end; else printf '\n'; fi
+    printf '%s%s%s  [%d/%d]\n' "$c_rail_bad" "$page_title" "$C_RST" \
+      "$((pos / page_size + 1))" "$(((total + page_size - 1) / page_size))"
+    printf '%s\n' "$table_head" "${disk_rows[@]:pos:page_size}"
+    if (( zh )); then
+      printf '  回车或 [v] 翻页，末页返回确认  [q] 返回  [%ds] ' "$remaining"
+    else
+      printf '  ENTER/[v] next or finish  [q] return  [%ds] ' "$remaining"
+    fi
+    IFS= read -r -s -t "$remaining" -n 1 key || return 1
+    case "$key" in
+      q|Q) break ;;
+      ''|v|V) ;;
+      *) return 1 ;;
+    esac
+  done
+  printf '\n'
+  _disk_frame
 }
 
 confirm_disk_write() {
+  ui_stage_end
   local timeout="${1:-120}"
 
   if (( ${#DISK_CAND[@]} == 0 )); then
@@ -445,103 +543,52 @@ confirm_disk_write() {
     return $?
   fi
 
-  local w rail hair sep_w BRAND_COMPACT=1
+  local w rail='|' BRAND_COMPACT=1 zh=0 legacy=0
+  local c_rail_bad="$C_RED$C_BLD" c_bri="${PC[bright]:-$C_BLD}"
+  local disk_head disk_foot table_head page_title viewer prompt final_prompt rec color
+  local -a disk_rows=() table=()
   w="$(panel_width)"
-  rail='|'; hair='-'
-  if ui_is_unicode; then
-    rail='▎'
-    hair="$(_ui_hair)"
-  fi
-  sep_w=$(( w - 3 )); (( sep_w < 10 )) && sep_w=10
-  [[ -t 1 ]] && { screen_home; screen_end; }
-
-  local c_rail_bad="$C_RED$C_BLD" c_rail_ok="$C_GRN" c_rail_warn="$C_YEL" c_rail_cyn="$C_CYN"
-  local c_rail_dim="${PC[sep]:-$C_GRY}" c_bri="${PC[bright]:-$C_BLD}" c_slv=""
-  [[ -n "${C_RST:-}" ]] && c_slv=$'\033[37m'
-
-  brand_bar "$w" "DISK STRESS CONFIRM"
-  box_rule "$w"
-  printf '\n'
-  if [[ "${KLB_DISK_CJK:-0}" == 1 ]]; then
-    printf '%s%s%s %s破坏性硬盘写盘确认（可选）%s  %s·%s  %sDISK STRESS TEST (DESTRUCTIVE)%s\n' \
-      "$c_rail_bad" "$rail" "$C_RST" "$C_RED$C_BLD" "$C_RST" "$c_rail_dim" "$C_RST" "$c_slv" "$C_RST"
-  else
-    printf '%s%s%s %sDISK STRESS TEST  (OPTIONAL, DESTRUCTIVE)%s\n' \
-      "$c_rail_bad" "$rail" "$C_RST" "$C_RED$C_BLD" "$C_RST"
-  fi
-  printf '%s%s%s %s%s%s\n' "$c_rail_dim" "$rail" "$C_RST" "$c_rail_dim" "$(_ui_repeat "$hair" "$sep_w")" "$C_RST"
-
-  if [[ "${KLB_DISK_CJK:-0}" == 1 ]]; then
-    printf '%s%s%s  %s● 硬盘清单与 SMART 健康信息已采集完成，跳过写盘仍完整保留在报告中。%s\n' \
-      "$c_rail_ok" "$rail" "$C_RST" "$C_GRN" "$C_RST"
-  fi
-  printf '%s%s%s  %sDisk %sinventory%s (model / capacity / serial / firmware / SMART health) has %salready been collected%s.%s\n' \
-    "$c_rail_ok" "$rail" "$C_RST" "$c_slv" "$C_GRN" "$c_slv" "$C_GRN" "$c_slv" "$C_RST"
-  printf '\n'
-
-  if [[ "${KLB_DISK_CJK:-0}" == 1 ]]; then
-    printf '%s%s%s  %s警告：破坏性硬盘测试%s  %s·%s  %sWARNING: DESTRUCTIVE DISK TEST%s\n' \
-      "$c_rail_bad" "$rail" "$C_RST" "$C_RED$C_BLD" "$C_RST" "$c_rail_dim" "$C_RST" "$C_RED$C_BLD" "$C_RST"
-    printf '%s%s%s  %s测试将直接向下列硬盘写入数据，覆盖原有内容！%s\n' "$c_rail_bad" "$rail" "$C_RST" "$C_RED$C_BLD" "$C_RST"
-    printf '%s%s%s  %sThis test writes directly to the disks listed below, overwriting existing data!%s\n' "$c_rail_bad" "$rail" "$C_RST" "$c_slv" "$C_RST"
-    printf '%s%s%s  %s写入测速阶段就会覆盖数据，无需等到硬盘压力测试。%s\n' "$c_rail_bad" "$rail" "$C_RST" "$C_RED$C_BLD" "$C_RST"
-    printf '%s%s%s  %sData overwriting begins during the write benchmark, BEFORE the disk stress test.%s\n' "$c_rail_bad" "$rail" "$C_RST" "$c_slv" "$C_RST"
-    printf '%s%s%s  %s测试导致数据丢失，一切损失由测试者负责。%s\n' "$c_rail_bad" "$rail" "$C_RST" "$C_RED$C_BLD" "$C_RST"
-    printf '%s%s%s  %sThe test causes data loss. The operator is responsible for all resulting losses.%s\n' "$c_rail_bad" "$rail" "$C_RST" "$c_slv" "$C_RST"
-  else
-    printf '%s%s%s  %sWARNING: DESTRUCTIVE DISK TEST%s\n' "$c_rail_bad" "$rail" "$C_RST" "$C_RED$C_BLD" "$C_RST"
-    printf '%s%s%s  %sThis test writes directly to the disks listed below, overwriting existing data!%s\n' "$c_rail_bad" "$rail" "$C_RST" "$C_RED$C_BLD" "$C_RST"
-    printf '%s%s%s  %sData overwriting begins during the write benchmark, BEFORE the disk stress test.%s\n' "$c_rail_bad" "$rail" "$C_RST" "$C_RED$C_BLD" "$C_RST"
-    printf '%s%s%s  %sThe test causes data loss. The operator is responsible for all resulting losses.%s\n' "$c_rail_bad" "$rail" "$C_RST" "$C_RED$C_BLD" "$C_RST"
-  fi
-  printf '%s%s%s  %sDefault is to SKIP. Only continue if you really mean to wipe these disks.%s\n\n' \
-    "$c_rail_warn" "$rail" "$C_RST" "$C_YEL" "$C_RST"
-
-  if [[ "${KLB_DISK_CJK:-0}" == 1 ]]; then
-    printf '%s%s%s %s待写入目标硬盘清单%s\n' "$c_rail_cyn" "$rail" "$C_RST" "$C_CYN$C_BLD" "$C_RST"
-  else
-    printf '%s%s%s %sTARGET DISKS TO BE OVERWRITTEN%s\n' "$c_rail_cyn" "$rail" "$C_RST" "$C_CYN$C_BLD" "$C_RST"
-  fi
-  printf '%s%s%s  %s%-14s %10s  %-26s %-20s %s%s\n' \
-    "$c_rail_cyn" "$rail" "$C_RST" "$c_slv" "DEVICE" "SIZE" "MODEL" "SERIAL" "PARTITION TABLE" "$C_RST"
-  printf '%s%s%s %s%s%s\n' "$c_rail_dim" "$rail" "$C_RST" "$c_rail_dim" "$(_ui_repeat "$hair" "$sep_w")" "$C_RST"
-  local rec path size model serial rota tran pttype
-  for rec in "${DISK_INFO[@]}"; do
-    IFS='|' read -r path size model serial rota tran pttype <<< "$rec"
-    local flag="${c_slv}none (looks blank)${C_RST}" row_rail="$c_rail_cyn"
-    if [[ "$pttype" != "none" && "$pttype" != "-" ]]; then
-      flag="${C_YEL}${pttype} -- HAS EXISTING DATA${C_RST}"
-      row_rail="$c_rail_warn"
-    fi
-    printf '%s%s%s  %s%-14s%s %s%10s%s  %s%-26.26s%s %s%-20.20s%s %b\n' \
-      "$row_rail" "$rail" "$C_RST" \
-      "$C_CYN" "$path" "$C_RST" \
-      "$c_bri" "$size" "$C_RST" \
-      "$c_bri" "$model" "$C_RST" \
-      "$c_slv" "$serial" "$C_RST" \
-      "$flag"
+  if (( COLS >= 60 && COLS < w )); then w="$COLS"; fi
+  ui_is_unicode && rail='▎'
+  ui_is_cjk && zh=1
+  # 未指定语言的旧独立入口保留双语安全警告。
+  if [[ -z "${KLBURN_LANG:-}" ]] && ui_is_unicode; then legacy=1; fi
+  mapfile -t table < <(_disk_table "$w" "$zh")
+  (( ${#DISK_CAND[@]} == ${#DISK_INFO[@]} &&
+     ${#table[@]} == 1 + ${#DISK_INFO[@]} + ${#DISK_EXCLUDED[@]} )) || return 1
+  table_head="$C_CYN$rail  ${table[0]:1}$C_RST"
+  for rec in "${table[@]:1}"; do
+    case "${rec:0:1}" in
+      E) color="$C_GRN" ;;
+      D) color="$C_YEL" ;;
+      B) color="$C_CYN" ;;
+    esac
+    disk_rows+=("$color$rail  ${rec:1}$C_RST")
   done
-
-  if (( ${#DISK_EXCLUDED[@]} )); then
-    printf '\n'
-    if [[ "${KLB_DISK_CJK:-0}" == 1 ]]; then
-      printf '%s%s%s %s已安全排除（绝不写入）%s  %s·  Excluded (will NOT be touched)%s\n' \
-        "$c_rail_ok" "$rail" "$C_RST" "$C_GRN" "$C_RST" "$c_rail_dim" "$C_RST"
-    else
-      printf '%s%s%s %sExcluded (will NOT be touched):%s\n' "$c_rail_ok" "$rail" "$C_RST" "$C_GRN" "$C_RST"
+  page_title="WARNING: DESTRUCTIVE DISK TEST"
+  (( zh )) && page_title="警告：破坏性硬盘写入确认"
+  disk_head="$(
+    brand_bar "$w" "DISK STRESS CONFIRM"
+    if (( zh || legacy )); then
+      printf '%s%s  警告：破坏性硬盘写入确认%s\n' "$c_rail_bad" "$rail" "$C_RST"
+      printf '%s%s  测试将直接向下列目标硬盘写入数据，覆盖原有内容！%s\n' "$c_rail_bad" "$rail" "$C_RST"
+      printf '%s%s  写入测速阶段就会覆盖数据，无需等到硬盘压力测试。%s\n' "$c_rail_bad" "$rail" "$C_RST"
+      printf '%s%s  测试导致数据丢失，一切损失由测试者负责。%s\n' "$c_rail_bad" "$rail" "$C_RST"
     fi
-    local e epath esize emodel ewhy
-    for e in "${DISK_EXCLUDED[@]}"; do
-      IFS='|' read -r epath esize emodel ewhy <<< "$e"
-      printf '%s%s%s  %s%-14s%s %s%10s%s  %s%s%s\n' \
-        "$c_rail_ok" "$rail" "$C_RST" \
-        "$c_slv" "$epath" "$C_RST" \
-        "$c_slv" "$esize" "$C_RST" \
-        "$c_rail_dim" "$ewhy" "$C_RST"
-    done
-  fi
-  printf '\n'
-  box_rule "$w"
+    if (( zh )); then
+      printf '%s%s  默认跳过。请先备份数据，核对目标硬盘。%s\n' "$C_YEL" "$rail" "$C_RST"
+      printf '%s%s 待写入目标硬盘清单（%d 块，另排除 %d 块）%s\n' "$C_CYN" "$rail" "${#DISK_CAND[@]}" "${#DISK_EXCLUDED[@]}" "$C_RST"
+    else
+      printf '%s%s  WARNING: DESTRUCTIVE DISK TEST%s\n' "$c_rail_bad" "$rail" "$C_RST"
+      printf '%s%s  Direct writes overwrite the listed target disks.%s\n' "$c_rail_bad" "$rail" "$C_RST"
+      printf '%s%s  Benchmark writes start BEFORE the disk stress test.%s\n' "$c_rail_bad" "$rail" "$C_RST"
+      printf '%s%s  The test causes data loss. You bear all resulting losses.%s\n' "$c_rail_bad" "$rail" "$C_RST"
+      printf '%s%s  Default is to SKIP. Back up important data first.%s\n' "$C_YEL" "$rail" "$C_RST"
+      printf '%s%s TARGET DISKS TO BE OVERWRITTEN (%d, %d excluded)%s\n' "$C_CYN" "$rail" "${#DISK_CAND[@]}" "${#DISK_EXCLUDED[@]}" "$C_RST"
+    fi
+    printf '%s\n' "$table_head"
+    box_rule "$w"
+  )"
 
   # ---------------- 第 1 关：打 y 或 yes 再回车 ----------------
   #
@@ -558,18 +605,22 @@ confirm_disk_write() {
   #
   #    ⚠️ 放宽的**只有认哪些字符串**。两关都要回车、两关都在、默认全是跳过，
   #      这三条一个都没动，test-hw-checks 和 mutate 里各有断言钉着。
-  if [[ "${KLB_DISK_CJK:-0}" == 1 ]]; then
-    printf '  %s输入 y 或 yes 并按回车，进入最终确认。%s\n' "$c_bri" "$C_RST"
+  if (( zh )); then
+    prompt="  输入 y 或 yes 继续 >"
+    final_prompt="  输入 y 或 yes 确认覆盖 >"
+    disk_foot="$(box_rule "$w"
+      printf '  %s输入 y 或 yes 并按回车，进入最终确认。%s\n' "$c_bri" "$C_RST"
+      printf '  直接回车、其他输入或 %d 秒超时均跳过。\n' "$timeout")"
+  else
+    prompt="  Type y or yes to continue >"
+    final_prompt="  Type y or yes to ERASE >"
+    disk_foot="$(box_rule "$w"
+      printf '  %sType  y  or  yes  and press ENTER to continue.%s\n' "$c_bri" "$C_RST"
+      printf '  ENTER alone, other input or %ds timeout: SKIP.\n' "$timeout")"
   fi
-  printf '  %sType  y  or  yes  and press ENTER to continue to the final confirmation.%s\n' "$c_bri" "$C_RST"
-  if [[ "${KLB_DISK_CJK:-0}" == 1 ]]; then
-    printf '  %s直接回车、其他输入或超时：跳过破坏性硬盘测试。%s\n' "$c_rail_dim" "$C_RST"
-  fi
-  printf '  %sENTER alone, any other text (typo included), or %ds timeout  ->  SKIP.%s\n\n' \
-    "$c_rail_dim" "$timeout" "$C_RST"
-
+  _disk_frame || return 1
   local answer=""
-  if ! read_line_countdown answer "$timeout" "  Type y or yes to continue >"; then
+  if ! read_line_countdown answer "$timeout" "$prompt" "$viewer"; then
     warn "No input for ${timeout}s - skipping disk stress test."
     DISK_SKIP_REASON="等待 ${timeout}s 无人确认，按默认跳过（硬盘信息已采集）"
     return 1
@@ -594,40 +645,24 @@ confirm_disk_write() {
   #    终端会滚动，把 H2+ 顶栏顶出屏幕，提示行也被挤到最底一行
   #    （fbterm 像素闸 2026-12 抓到的 shot-disk-confirm-final 就是这么回来的）。
   #    清屏 + 重画顶栏，两种输入模式（TTY 走 ESC、串口走换行）都安全。
-  if [[ -t 1 ]]; then
-    screen_home
-    screen_end
+  disk_head="$(
     brand_bar "$w" "DISK STRESS CONFIRM"
-  else
-    printf '\n'
-  fi
-  box_rule "$w"
-  if [[ "${KLB_DISK_CJK:-0}" == 1 ]]; then
-    printf '%s%s%s %s最终警告%s  %s·%s  %sFINAL WARNING%s\n' \
-      "$c_rail_bad" "$rail" "$C_RST" "$C_RED$C_BLD" "$C_RST" "$c_rail_dim" "$C_RST" "$C_RED$C_BLD" "$C_RST"
-  else
-    printf '%s%s%s %sFINAL WARNING%s\n' "$c_rail_bad" "$rail" "$C_RST" "$C_RED$C_BLD" "$C_RST"
-  fi
-  printf '%s%s%s %s%s%s\n' "$c_rail_bad" "$rail" "$C_RST" "$c_rail_dim" "$(_ui_repeat "$hair" "$sep_w")" "$C_RST"
-  if [[ "${KLB_DISK_CJK:-0}" == 1 ]]; then
-    printf '%s%s%s  %s下列硬盘上的原有数据将被覆盖，此操作无法撤销！%s\n' "$c_rail_bad" "$rail" "$C_RST" "$C_RED$C_BLD" "$C_RST"
-    printf '%s%s%s  %sExisting data on the disks below will be overwritten. This action CANNOT be undone!%s\n' "$c_rail_bad" "$rail" "$C_RST" "$c_slv" "$C_RST"
-    printf '%s%s%s  %s请确认重要数据已备份，再继续测试。 / Back up all important data before proceeding.%s\n' "$c_rail_bad" "$rail" "$C_RST" "$c_slv" "$C_RST"
-    printf '%s%s%s  %s测试导致数据丢失，一切损失由测试者负责。%s\n' "$c_rail_bad" "$rail" "$C_RST" "$C_RED$C_BLD" "$C_RST"
-    printf '%s%s%s  %sThe test causes data loss. The operator is responsible for all resulting losses.%s\n' "$c_rail_bad" "$rail" "$C_RST" "$c_slv" "$C_RST"
-  else
-    printf '%s%s%s  %sExisting data on the disks below will be overwritten. This action CANNOT be undone!%s\n' "$c_rail_bad" "$rail" "$C_RST" "$C_RED$C_BLD" "$C_RST"
-    printf '%s%s%s  %sBack up all important data before proceeding.%s\n' "$c_rail_bad" "$rail" "$C_RST" "$C_RED$C_BLD" "$C_RST"
-    printf '%s%s%s  %sThe test causes data loss. The operator is responsible for all resulting losses.%s\n' "$c_rail_bad" "$rail" "$C_RST" "$C_RED$C_BLD" "$C_RST"
-  fi
-  printf '%s%s%s %s%s%s\n' "$c_rail_bad" "$rail" "$C_RST" "$c_rail_dim" "$(_ui_repeat "$hair" "$sep_w")" "$C_RST"
-  for rec in "${DISK_INFO[@]}"; do
-    IFS='|' read -r path size model serial rota tran pttype <<< "$rec"
-    printf '%s%s%s  %s%-14s %10s  %-26.26s %-20.20s%s\n' \
-      "$c_rail_bad" "$rail" "$C_RST" "$C_RED$C_BLD" "$path" "$size" "$model" "$serial" "$C_RST"
-  done
-  box_rule "$w"
-  printf '\n'
+    box_rule "$w"
+    if (( zh || legacy )); then
+      printf '%s%s 最终警告（将覆盖 %d 块目标盘）%s\n' "$c_rail_bad" "$rail" "${#DISK_CAND[@]}" "$C_RST"
+      printf '%s%s  目标硬盘上的原有数据将被覆盖，此操作无法撤销！%s\n' "$c_rail_bad" "$rail" "$C_RST"
+      printf '%s%s  请确认重要数据已备份，再继续测试。%s\n' "$c_rail_bad" "$rail" "$C_RST"
+      printf '%s%s  测试导致数据丢失，一切损失由测试者负责。%s\n' "$c_rail_bad" "$rail" "$C_RST"
+    fi
+    if (( ! zh )); then
+      printf '%s%s FINAL WARNING: %d TARGET DISKS%s\n' "$c_rail_bad" "$rail" "${#DISK_CAND[@]}" "$C_RST"
+      printf '%s%s  Overwriting target disks CANNOT be undone!%s\n' "$c_rail_bad" "$rail" "$C_RST"
+      printf '%s%s  Back up all important data before proceeding.%s\n' "$c_rail_bad" "$rail" "$C_RST"
+      printf '%s%s  The test causes data loss. You bear all resulting losses.%s\n' "$c_rail_bad" "$rail" "$C_RST"
+    fi
+    printf '%s\n' "$table_head"
+    box_rule "$w"
+  )"
   # ⚠️ 两关的操作方式必须**一模一样**：都是打字 + 回车。
   #
   # 1.9.8 之前第一关是"打 yes 再回车"，第二关却是**单键**（`[y]` / `[n]`，
@@ -639,20 +674,18 @@ confirm_disk_write() {
   #   * 别的什么都不擦：打错（yas / ye / n）、直接回车、超时
   # `[n]` 那一项也去掉了 —— "不擦"是默认动作，不需要专门给它一个按键，
   # 列出来反而让人以为"必须选一个"。
-  printf '  %s[YES]%s  erase and stress-test these disks\n' "$c_bri" "$C_RST"
-  if [[ "${KLB_DISK_CJK:-0}" == 1 ]]; then
-    printf '  %s输入 y 或 yes 并按回车，授权覆盖数据并继续测试。%s\n' "$c_bri" "$C_RST"
-  fi
-  printf '  Type y or yes and press ENTER to authorize data overwriting and continue testing.\n'
-  if [[ "${KLB_DISK_CJK:-0}" == 1 ]]; then
-    printf '  %s直接回车、其他输入或超时：跳过破坏性硬盘测试。%s\n' "$c_rail_dim" "$C_RST"
-  fi
-  printf '  %sENTER alone, any other input, or %ds timeout: SKIP destructive disk testing.%s\n\n' \
-    "$c_rail_dim" "60" "$C_RST"
-
   local answer2="" final_timeout=60
+  disk_foot="$(box_rule "$w"
+    if (( zh )); then
+      printf '  %s输入 y 或 yes 并按回车，授权覆盖数据并继续测试。%s\n' "$c_bri" "$C_RST"
+      printf '  直接回车、其他输入或 %d 秒超时均跳过。\n' "$final_timeout"
+    else
+      printf '  Type y or yes and press ENTER to authorize overwriting.\n'
+      printf '  ENTER alone, other input or %ds timeout: SKIP.\n' "$final_timeout"
+    fi)"
+  _disk_frame || return 1
   if ! read_line_countdown answer2 "$final_timeout" \
-       "  ${C_RED}${C_BLD}Type y or yes to ERASE >${C_RST}"; then
+       "${C_RED}${C_BLD}${final_prompt}${C_RST}" "$viewer"; then
     warn "Final confirmation timed out - skipping disk stress test."
     DISK_SKIP_REASON="最终确认面板等待 ${final_timeout}s 无响应，自动跳过（硬盘信息已采集）"
     return 1

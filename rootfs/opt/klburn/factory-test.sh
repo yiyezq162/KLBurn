@@ -76,7 +76,10 @@ if mount_data_partition; then
 else
   printf '\n'
   printf '%s' "$C_YEL$C_BLD"
-  cat <<'EOF'
+  if ui_is_cjk; then
+    printf '  未找到 U 盘数据分区。报告暂存于 /tmp/klburn-out，断电前请复制。\n  请检查 U 盘第二分区是否为 exFAT，卷标是否为 KLBURN。\n'
+  else
+    cat <<'EOF'
   ##############################################################
   #  WARNING: NO USB DATA PARTITION FOUND                      #
   #                                                            #
@@ -94,6 +97,7 @@ else
   #  off the machine before powering down.                     #
   ##############################################################
 EOF
+  fi
   printf '%s\n' "$C_RST"
   sleep 8
 fi
@@ -230,11 +234,13 @@ else
 fi
 
 # ---------------------------------------------------------------- 采集
+ui_stage_begin 1 "硬件采集与配置核对"
 collect_all
 # 配置一致性核对：读的全是 collect_all 已经落盘的文件，自己不跑耗时命令，
 # 所以紧跟在它后面。放在配置核对面板**之前** —— 现场那一屏就能看到
 # "内存混插了""序列号对不上"，不用等三十分钟压测跑完。
 conformance_all
+ui_stage_end
 
 # ---------------------------------------------------------------- 范围里的部件不在这台机器上
 #
@@ -262,7 +268,10 @@ if [[ "$KLB_SCOPE" == "gpu" ]] && (( GPU_PRESENT == 0 )); then
 这不是硬件故障 —— 请确认是不是选错了测试范围、或者测错了机器，重新测试后以新报告为准。" ""
   printf '\n'
   printf '%s' "$C_RED$C_BLD"
-  cat <<'EOF'
+  if ui_is_cjk; then
+    printf '  未发现可用独立显卡，本轮无效。请核对机器与测试范围后重测。\n'
+  else
+    cat <<'EOF'
   ##############################################################
   #  NO GPU FOUND - GPU-ONLY TEST CANNOT RUN                   #
   #                                                            #
@@ -276,6 +285,7 @@ if [[ "$KLB_SCOPE" == "gpu" ]] && (( GPU_PRESENT == 0 )); then
   #  Re-run and pick  [1] FULL BURN-IN  for a normal test.     #
   ##############################################################
 EOF
+  fi
   printf '%s\n' "$C_RST"
   warn "GPU-only scope on a machine with no usable GPU - skipping all test phases."
   sleep 5
@@ -291,7 +301,10 @@ elif [[ "$KLB_SCOPE" == "disk" ]] && (( DISK_SCOPE_DECLINED == 1 )); then
 只想留存硬盘信息与 SMART 状态、不做破坏性写入，请选择「仅导出报告」。" ""
   printf '\n'
   printf '%s' "$C_RED$C_BLD"
-  cat <<'EOF'
+  if ui_is_cjk; then
+    printf '  未确认覆盖硬盘，本轮无效。只需采集信息时请选择 [6]。\n'
+  else
+    cat <<'EOF'
   ##############################################################
   #  DISK WRITE NOT CONFIRMED - DISK-ONLY TEST CANNOT RUN      #
   #                                                            #
@@ -307,6 +320,7 @@ elif [[ "$KLB_SCOPE" == "disk" ]] && (( DISK_SCOPE_DECLINED == 1 )); then
   #  all, re-run and pick  [6] INVENTORY ONLY .                #
   ##############################################################
 EOF
+  fi
   printf '%s\n' "$C_RST"
   warn "Disk-only scope without write confirmation - skipping all test phases."
   sleep 5
@@ -321,7 +335,10 @@ elif [[ "$KLB_SCOPE" == "disk" ]] && (( ${#DISK_CAND[@]} == 0 )); then
 这不是硬件故障 —— 请确认是不是选错了测试范围、或者测错了机器，重新测试后以新报告为准。" ""
   printf '\n'
   printf '%s' "$C_RED$C_BLD"
-  cat <<'EOF'
+  if ui_is_cjk; then
+    printf '  没有可测硬盘，本轮无效。请检查硬盘是否已安装或正在使用。\n'
+  else
+    cat <<'EOF'
   ##############################################################
   #  NO TESTABLE DISK - DISK-ONLY TEST CANNOT RUN              #
   #                                                            #
@@ -336,6 +353,7 @@ elif [[ "$KLB_SCOPE" == "disk" ]] && (( ${#DISK_CAND[@]} == 0 )); then
   #  Re-run and pick  [1] FULL BURN-IN  for a normal test.     #
   ##############################################################
 EOF
+  fi
   printf '%s\n' "$C_RST"
   warn "Disk-only scope with no testable disk - skipping all test phases."
   sleep 5
@@ -435,6 +453,7 @@ if scope_has_stress && (( SCOPE_ABORT == 0 )); then
   # PCIe 链路全程复读从这儿开始起 —— 它要盖住**所有会给设备加载的阶段**
   # （基准、专项验证、压测），空闲降速的卡才有机会被读到回满的那一刻。
   # 详见 lib/collect.sh 里 pcie_link_monitor_start 上面那段。
+  ui_stage_begin 1 "性能基准与部件验证"
   run_state phase baseline
   pcie_link_monitor_start
 
@@ -458,6 +477,7 @@ if scope_has_stress && (( SCOPE_ABORT == 0 )); then
 
   # 逐核频率/温度/功耗的采样。只留档不判定，起不来就当没有（见 stress.sh）。
   turbostat_start
+  ui_stage_end
 
   # ---- CPU / 内存 / GPU（在范围里的那几项并发跑）----
   # burn_label 为空 = 这一轮这三样一个都不压（硬盘专测），整段跳过。
@@ -538,6 +558,7 @@ fi
 # 范围里的部件压根不在这台机器上（SCOPE_ABORT）时同理 —— 什么都没压过，
 # 也就没有"压测把什么逼出来了"可查。
 if scope_has_stress && (( SCOPE_ABORT == 0 )); then
+  ui_stage_begin 3 "压测后复查"
   run_state phase verify
   verify_all
 fi
@@ -551,6 +572,7 @@ if (( DISK_CONFIRMED == 1 )); then
   DISK_TESTED_LIST="$(printf '%s ' "${DISK_CAND[@]:-}" | sed 's/ $//')"
 fi
 
+ui_stage_begin 4 "生成报告"
 run_state phase report
 cat > "$RUN_DIR/meta.json.tmp" <<EOF
 {
@@ -717,6 +739,7 @@ run_state publish
 # 文本匹配依赖 jq -cn 的输出恰好没有空格（`"status":"FAIL"`），格式一变就永远
 # 匹配不上，而且不会有任何报错，表现是每台机器都显示绿色 PASS。
 # 报告生成器那边本来就是解析 JSON 判的，这里跟它走同一条路，两边不会打架。
+ui_stage_end
 completion_frame="$(
   BRAND_COMPACT=1
   OVERALL="PASS"

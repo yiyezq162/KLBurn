@@ -301,6 +301,21 @@ systemctl enable klburn.service >/dev/null 2>&1 \
   || fail "klburn.service 没有真正 enable 成功，做出来的盘开机不会自动跑测试"
 say "klburn.service 已设为开机自启（ExecStart=$KLB_MAIN）"
 
+# ---------------------------------------------------------------- NVIDIA 后台预加载
+if [[ "${KLBURN_EDITION:-full}" == "full" && "${INCLUDE_NVIDIA:-0}" == "1" ]]; then
+  chmod 0755 /opt/klburn/lib/gpu-preload.sh
+  systemctl enable klburn-gpu-preload.service >/dev/null 2>&1 \
+    || fail "systemctl enable klburn-gpu-preload.service 失败"
+else
+  for preload_file in /etc/systemd/system/klburn-gpu-preload.service \
+    /etc/systemd/system/multi-user.target.wants/klburn-gpu-preload.service \
+    /opt/klburn/lib/gpu-preload.sh; do
+    if [[ -e "$preload_file" || -L "$preload_file" ]]; then
+      rm -- "$preload_file"
+    fi
+  done
+fi
+
 # 构建期常量写进配置文件，运行时脚本读它。
 # 抬头（公司名 / 报告标题 / 产品名）就是在这里钉死进盘里的 —— 现场不会再问任何人。
 case "$KLBURN_LANG" in en|zh) ;; *) fail "KLBURN_LANG 必须是 en 或 zh";; esac

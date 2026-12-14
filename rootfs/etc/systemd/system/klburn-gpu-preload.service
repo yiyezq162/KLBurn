@@ -1,0 +1,10 @@
+[Unit]
+Description=KLBurn NVIDIA GPU Preload
+After=systemd-udev-settle.service local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/klburn/lib/gpu-preload.sh
+
+[Install]
+WantedBy=multi-user.target
