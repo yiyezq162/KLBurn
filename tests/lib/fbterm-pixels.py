@@ -1,4 +1,4 @@
-"""Check native QEMU P6 screenshots of the 1280x800, 9x18 fbterm console."""
+"""Check native QEMU P6 screenshots of the 1280x800, 9x18 or 11x22 fbterm console."""
 import argparse
 from collections import Counter
 from itertools import groupby
@@ -8,6 +8,8 @@ import struct
 
 
 SLATE = (11, 17, 27)
+FOOTER_BG = (28, 48, 71)
+CURSOR = (168, 185, 206)
 WIDTH, HEIGHT, CELL = 1280, 800, 9
 PIXEL = struct.Struct("3B")
 SEPARATOR = rb"(?:\s|\#[^\n]*\n)+"
@@ -45,25 +47,43 @@ def check_frame(path, require_rule):
                 for dy in range(1, 8)
             ):
                 raise ValueError(f"VGA background block {color} at x={i//3%WIDTH} y={i//3//WIDTH}")
-    # fbterm paints a 142x44 grid of 9x18 cells (1278x792 px) on the 1280x800
-    # panel, leaving a uniform dark hardware margin at the right (2px) and the
-    # bottom (8px). The whole bottom edge is therefore NOT background slate, so
-    # the old "last two rows are pure background" test flagged every healthy
-    # frame. Check the bottom two rows of the active cell grid instead, then
-    # allow only dark margin pixels outside the grid and reject any bright glyph
-    # ink that leaked into that strip (a genuine bottom crop).
-    grid_w = WIDTH // CELL * CELL      # 142 * 9 = 1278
-    grid_h = HEIGHT // 18 * 18         # 44 * 18 = 792
+    # Both grids end at y=792. Only the rightmost four pixels may be dark
+    # padding (1278px for 9x18, 1276px for 11x22). Check ink across all 1280.
+    cell_w, cell_h = 11, 22
+    grid_w = WIDTH // cell_w * cell_w
+    grid_h = HEIGHT // cell_h * cell_h
 
     def row_pixels(y):
         start = y * WIDTH * PIXEL.size
         return PIXEL.iter_unpack(raster[start:start + WIDTH * PIXEL.size])
 
+    # fbterm blinks a one-scanline underline in the blank cell immediately
+    # after the pinned bar, or after "  选择 > " below the completion key bar.
+    # Require the exact cursor color, width, position and empty cell above it.
+    def solid_span(y, x, width, color):
+        start = (y * WIDTH + x) * PIXEL.size
+        return raster[start:start + width * PIXEL.size] == bytes(color) * width
+
+    bar_w = grid_w - 2 * cell_w
+    cursor = range(0)
+    for bar_y, x in ((grid_h - 2, bar_w), (grid_h - cell_h - 1, 9 * cell_w)):
+        if (solid_span(bar_y, 0, bar_w, FOOTER_BG)
+                and solid_span(grid_h - 1, x, cell_w, CURSOR)
+                and all(solid_span(y, x, cell_w, background)
+                        for y in range(grid_h - cell_h, grid_h - 1))):
+            cursor = range(x, x + cell_w)
+            break
+
     inside = 0
     for y in range(grid_h - 2, grid_h):
         for x, pixel in enumerate(row_pixels(y)):
-            if x < grid_w and not near(pixel, background):
-                inside += 1
+            if near(pixel, background) or near(pixel, FOOTER_BG):
+                continue
+            if x >= grid_w and max(pixel) <= 20:
+                continue
+            if y == grid_h - 1 and x in cursor:
+                continue
+            inside += 1
     if inside:
         raise ValueError(f"{inside} non-background pixels in bottom two grid rows")
     leaked = 0

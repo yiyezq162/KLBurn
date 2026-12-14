@@ -269,6 +269,31 @@ def probe(data, expected, reason=""):
     assert result.returncode == expected and reason in result.stderr, result
 
 probe(raster, 0)
+footer, cursor = bytes((28, 48, 71)), bytes((168, 185, 206))
+for width, height in ((9, 18), (11, 22)):
+    pinned = raster.copy()
+    grid = 1280 // width * width
+    bar = grid - 2 * width
+    for y in range(792 - height, 792):
+        start = y * 3840
+        pinned[start:start+bar*3] = footer * bar
+        pinned[start+grid*3:start+3840] = bytes((1280 - grid) * 3)
+    probe(pinned, 0)
+    for x, y in ((42, 790), (42, 791), (1279, 791), (42, 792)):
+        broken = pinned.copy()
+        pos = (1280*y + x) * 3
+        broken[pos:pos+3] = cursor
+        probe(broken, 1, "bottom")
+
+    # Only a complete one-cell underline at the end of the 11x22 bar is valid.
+    if width == 11:
+        pos = (1280*791 + bar) * 3
+        pinned[pos:pos+width*3] = cursor * width
+        probe(pinned, 0)
+        for offset, color in ((pos, bg), (pos-3840, cursor)):
+            broken = pinned.copy()
+            broken[offset:offset+3] = color
+            probe(broken, 1, "bottom")
 broken = raster.copy()
 for x in range(8, 1278, 9):
     broken[rule+x*3:rule+x*3+3] = bg
